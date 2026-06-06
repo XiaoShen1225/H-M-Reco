@@ -38,7 +38,7 @@
 
 活跃通道（8 个）：rule, price_range, profile, repurchase, cooccurrence, item2vec, trending, complement
 
-待评估（`enabled: False`）：visual (ResNet50 + FAISS, 105K 图片, 99.6% 覆盖率)
+待评估（`enabled: False`）：visual (ResNet50/ViT-B/16 + FAISS + 双策略, 105K 图片, 99.6% 覆盖率)
 
 已弃用（`enabled: False`）：ALS, Two-Tower, Content, Geo, SVD, item_attribute, global_hot
 

@@ -34,6 +34,8 @@ VALID_DAYS = 7      # 验证集天数
 # ── 召回参数 ──────────────────────────────────────────
 RECALL_CACHE_K = 300         # 每个通道缓存候选数（独立于候选池大小，给融合留空间）
 RECALL_CANDIDATE_LIMIT = 300  # 每人最终候选数（融合后取 top N）
+# 视觉召回 backbone: "resnet50" (2048-dim) 或 "vit_b16" (768-dim)
+VISUAL_BACKBONE = "resnet50"
 # ── 负采样比例 ────────────────────────────────────────
 # 实际负样本数受候选池大小隐式约束
 # (n_neg = min(max(MIN_PER_USER, n_pos × RATIO), len(neg_pool)) ≤ RECALL_CANDIDATE_LIMIT)

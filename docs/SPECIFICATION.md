@@ -241,7 +241,7 @@ Step 10: 验证 MAP@12
 
 | 通道 | 技术 | 状态 |
 |------|------|------|
-| visual | ResNet50 (2048-dim) + FAISS IndexFlatIP，覆盖 105,100 商品 (99.6%) | 已实现，等待缓存构建 + 评估 |
+| visual | ResNet50 (2048-dim) / ViT-B/16 (768-dim) + FAISS IndexFlatIP + 双检索策略 (mean_pool/item_level)，覆盖 105,100 商品 (99.6%) | 缓存构建中 (~52 min GPU) |
 
 ### 5.3 已弃用通道 (`enabled: False`)
 
