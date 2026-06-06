@@ -1,0 +1,24 @@
+{
+  "recall300": 0.259929326577505,
+  "recall100": 0.13804211613685877,
+  "budgets": {
+    "rule": 300,
+    "price_range": 300,
+    "profile": 300,
+    "repurchase": 300,
+    "cooccurrence": 300,
+    "item2vec": 300,
+    "trending": 300,
+    "complement": 300
+  },
+  "weights": {
+    "rule": 7,
+    "price_range": 8,
+    "profile": 6,
+    "repurchase": 7,
+    "cooccurrence": 6,
+    "item2vec": 3,
+    "trending": 10,
+    "complement": 6
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "candidate_limit": 100,
+  "best_recall": 0.10511136035891684,
+  "best_budgets": {
+    "price_range": 72,
+    "profile": 19,
+    "repurchase": 13,
+    "rule": 78,
+    "svd": 44
+  },
+  "default_recall": 0.09966351546226566,
+  "n_users": 2000,
+  "n_trials": 100,
+  "channels": [
+    "price_range",
+    "profile",
+    "repurchase",
+    "rule",
+    "svd"
+  ],
+  "top10": [
+    {
+      "rank": 1,
+      "recall": 0.10511136035891684,
+      "budgets": {
+        "price_range": 72,
+        "profile": 19,
+        "repurchase": 13,
+        "rule": 78,
+        "svd": 44
+      }
+    },
+    {
+      "rank": 2,
+      "recall": 0.1046306681621535,
+      "budgets": {
+        "price_range": 72,
+        "profile": 36,
+        "repurchase": 13,
+        "rule": 47,
+        "svd": 16
+      }
+    },
+    {
+      "rank": 3,
+      "recall": 0.10447043742989906,
+      "budgets": {
+        "price_range": 74,
+        "profile": 20,
+        "repurchase": 13,
+        "rule": 77,
+        "svd": 42
+      }
+    },
+    {
+      "rank": 4,
+      "recall": 0.10447043742989906,
+      "budgets": {
+        "price_range": 73,
+        "profile": 19,
+        "repurchase": 13,
+        "rule": 69,
+        "svd": 37
+      }
+    },
+    {
+      "rank": 5,
+      "recall": 0.10431020669764461,
+      "budgets": {
+        "price_range": 83,
+        "profile": 7,
+        "repurchase": 62,
+        "rule": 127,
+        "svd": 78
+      }
+    },
+    {
+      "rank": 6,
+      "recall": 0.10431020669764461,
+      "budgets": {
+        "price_range": 69,
+        "profile": 44,
+        "repurchase": 12,
+        "rule": 59,
+        "svd": 22
+      }
+    },
+    {
+      "rank": 7,
+      "recall": 0.10414997596539016,
+      "budgets": {
+        "price_range": 86,
+        "profile": 11,
+        "repurchase": 57,
+        "rule": 131,
+        "svd": 67
+      }
+    },
+    {
+      "rank": 8,
+      "recall": 0.10414997596539016,
+      "budgets": {
+        "price_range": 86,
+        "profile": 37,
+        "repurchase": 35,
+        "rule": 92,
+        "svd": 47
+      }
+    },
+    {
+      "rank": 9,
+      "recall": 0.10414997596539016,
+      "budgets": {
+        "price_range": 74,
+        "profile": 44,
+        "repurchase": 14,
+        "rule": 75,
+        "svd": 45
+      }
+    },
+    {
+      "rank": 10,
+      "recall": 0.10414997596539016,
+      "budgets": {
+        "price_range": 86,
+        "profile": 37,
+        "repurchase": 35,
+        "rule": 33,
+        "svd": 40
+      }
+    }
+  ]
+}

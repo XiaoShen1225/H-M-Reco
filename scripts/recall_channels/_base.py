@@ -1,0 +1,155 @@
+"""逐通道召回脚本共享基类 — 数据加载 + 缓存写入"""
+import sys, os, time, argparse, pathlib
+
+BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(BASE, "src"))
+
+import polars as pl
+from hm_recommender.data.loader import load_data
+from hm_recommender.data import TransactionCleaner
+from hm_recommender.recall.user_index import UserIndex
+from hm_recommender.config import get_cache_dirs, RECALL_CANDIDATE_LIMIT, RANDOM_SEED
+
+
+def _cache_paths(full=False):
+    """解析缓存路径：full=True → output/cache_full/, full=False → output/cache/"""
+    d = get_cache_dirs(full=full)
+    return d["channel_cache_dir"], d["channel_state_dir"]
+
+
+def prepare_data(sample_frac=None, n_users=None, full=False):
+    """加载数据 → 清洗 → 返回全部必要对象
+
+    full=False (评估模式): history = 最后 7 天前, target users = 验证周有购买的用户
+    full=True  (生产模式): history = 全部 transactions, target users = 全部 customers
+    """
+    articles, customers, transactions = load_data(sample_frac=sample_frac)
+
+    if full:
+        # 生产模式: 全量数据构建通道, 全量用户召回
+        tc = TransactionCleaner().fit(transactions)
+        history_clean = tc.transform(transactions, filter_price=False)
+        user_idx = UserIndex(history_clean)
+        gt_users = [str(u) for u in customers["customer_id"].unique().to_list()]
+        import random
+        random.seed(RANDOM_SEED)
+        if n_users and n_users < len(gt_users):
+            gt_users = random.sample(gt_users, n_users)
+        gt_users.sort()
+    else:
+        # 评估模式: history/valid 时间切分
+        max_date = transactions["t_dat"].max()
+        from datetime import timedelta
+        valid_start = max_date - timedelta(days=7)
+        history = transactions.filter(pl.col("t_dat") < valid_start)
+
+        tc = TransactionCleaner().fit(history)
+        history_clean = tc.transform(history, filter_price=False)
+        user_idx = UserIndex(history_clean)
+
+        valid_txn = transactions.filter(
+            (pl.col("t_dat") >= valid_start) & (pl.col("t_dat") <= max_date)
+        )
+        gt_users = [str(u) for u in valid_txn["customer_id"].unique().to_list()]
+        import random
+        random.seed(RANDOM_SEED)
+        if n_users and n_users < len(gt_users):
+            gt_users = random.sample(gt_users, n_users)
+        gt_users.sort()
+
+    return articles, customers, history_clean, user_idx, gt_users
+
+
+def save_channel_cache(channel_name, cands_dict, full=False):
+    """将单通道召回结果保存为 parquet (user_id, article_id, rank)"""
+    cache_dir, _ = _cache_paths(full=full)
+    pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for uid, aids in cands_dict.items():
+        for rank, aid in enumerate(aids):
+            rows.append({"user_id": uid, "article_id": int(aid), "rank": rank})
+
+    df = pl.DataFrame(rows) if rows else pl.DataFrame(
+        {"user_id": [], "article_id": [], "rank": []},
+        schema={"user_id": pl.Utf8, "article_id": pl.Int32, "rank": pl.Int32})
+    path = os.path.join(cache_dir, f"{channel_name}.parquet")
+    df.write_parquet(path)
+    return path
+
+
+def channel_cache_exists(channel_name, full=False):
+    cache_dir, _ = _cache_paths(full=full)
+    return os.path.exists(os.path.join(cache_dir, f"{channel_name}.parquet"))
+
+
+def channel_state_dir(channel_name, full=False):
+    """通道构建状态缓存路径"""
+    _, state_dir = _cache_paths(full=full)
+    return os.path.join(state_dir, channel_name)
+
+
+def save_channel_cache_streaming(channel_name, channel, test_users, k, full=False, chunk_size=50000):
+    """分块召回 + numpy columnar write，避免 tuple-list 内存爆炸（840MB tuples→240MB arrays）。"""
+    import tempfile, shutil, gc, numpy as np
+    cache_dir, _ = _cache_paths(full=full)
+    pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    parquet_path = os.path.join(cache_dir, f"{channel_name}.parquet")
+
+    tmpdir = tempfile.mkdtemp()
+    part_paths = []
+    total = 0
+
+    for i in range(0, len(test_users), chunk_size):
+        chunk = test_users[i:i + chunk_size]
+        cands = channel.recall_many(chunk, k=k)
+        if cands:
+            total_n = sum(len(aids) for aids in cands.values())
+            aid_arr = np.empty(total_n, dtype=np.int32)
+            rank_arr = np.empty(total_n, dtype=np.int32)
+            uid_list = [None] * total_n
+
+            idx = 0
+            for uid, aids in cands.items():
+                uid_s = str(uid)
+                n = len(aids)
+                aid_arr[idx:idx+n] = np.asarray(aids, dtype=np.int32)
+                rank_arr[idx:idx+n] = np.arange(n, dtype=np.int32)
+                uid_list[idx:idx+n] = [uid_s] * n
+                idx += n
+
+            part_df = pl.DataFrame({"user_id": uid_list, "article_id": aid_arr, "rank": rank_arr})
+            part_path = os.path.join(tmpdir, f"part_{i//chunk_size:05d}.parquet")
+            part_df.write_parquet(part_path)
+            part_paths.append(part_path)
+            del part_df, uid_list, aid_arr, rank_arr
+        total += len(cands)
+        if (i // chunk_size) % 5 == 0:
+            print(f"  [{channel_name}] chunk {i//chunk_size + 1}: {len(chunk)} users → {len(cands)} 召回 ({total:,} total)")
+        del cands, chunk; gc.collect()
+
+    if part_paths:
+        pl.scan_parquet(part_paths).sink_parquet(parquet_path, compression="zstd")
+    else:
+        pl.DataFrame({"user_id": [], "article_id": [], "rank": []},
+                     schema={"user_id": pl.Utf8, "article_id": pl.Int32, "rank": pl.Int32}
+                     ).write_parquet(parquet_path)
+
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    return parquet_path
+
+
+def channel_state_exists(channel_name, full=False):
+    """检查通道构建状态缓存是否存在"""
+    d = channel_state_dir(channel_name, full=full)
+    return os.path.exists(os.path.join(d, "state.json")) or \
+           os.path.exists(os.path.join(d, "mappings.json"))
+
+
+def common_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--users", "-n", type=int, default=None, help="用户数 (default: 全量)")
+    p.add_argument("--force", "-f", action="store_true", help="强制重建缓存")
+    p.add_argument("--sample", "-s", type=float, default=None, help="采样比例")
+    p.add_argument("--full", action="store_true", help="生产模式: 全量 transactions + 全量 customers")
+    return p

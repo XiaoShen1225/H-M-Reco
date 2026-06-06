@@ -1,0 +1,445 @@
+"""
+多路召回融合 (Stage 1) — Union + dedup + 通道来源元数据
+
+所有启用的召回通道分别召回 → 合并去重 → cap at RECALL_CANDIDATE_LIMIT。
+通道由 ChannelRegistry 统一管理，MultiRecallFusion 动态适配所有通道。
+"""
+import os
+import random as _random
+from typing import Optional
+import polars as pl
+
+from ..config import RECALL_CANDIDATE_LIMIT
+from ..utils.lru_cache import LRUCache
+from ..utils import get_logger
+
+logger = get_logger(__name__)
+
+# 通道属性名映射：channel_name → backward-compat 属性名
+_CHANNEL_ATTR_MAP = {
+    "rule": "rule_gen",
+    "price_range": "price_range_gen",
+    "svd": "svd_gen",
+    "profile": "profile_gen",
+    "repurchase": "repurchase_gen",
+}
+
+
+class MultiRecallFusion:
+    """多路召回融合 — Union + dedup
+
+    所有通道分别召回 → 合并去重 → cap at RECALL_CANDIDATE_LIMIT。
+    通道由 ChannelRegistry.build_fusion() 注入，支持动态启用/禁用。
+    """
+
+    _DEFAULT_BUDGETS = {
+        "rule": 40, "price_range": 55, "svd": 45,
+        "profile": 35, "repurchase": 5, "cooccurrence": 55,
+    }
+
+    def __init__(self, channels=None, history=None, articles=None,
+                 weights=None, budgets=None, track_meta=True,
+                 fusion_strategy="consensus", **kwargs):
+        self.channels = dict(channels) if channels else {}
+        for ch_name, attr in _CHANNEL_ATTR_MAP.items():
+            if attr in kwargs and kwargs[attr] is not None:
+                self.channels[ch_name] = kwargs[attr]
+            setattr(self, attr, self.channels.get(ch_name))
+
+        self._budgets = dict(budgets) if budgets is not None else dict(self._DEFAULT_BUDGETS)
+        self._weights = dict(weights) if weights is not None else {}
+        self._track_meta = track_meta
+        self._fusion_strategy = fusion_strategy
+
+        self._cold_items = []
+        if history is not None:
+            pop_df = history["article_id"].value_counts()
+            self._item_pop = pop_df["article_id"].to_list()
+            if articles is not None:
+                hot_set = set(self._item_pop)
+                all_ids = articles["article_id"].unique().to_list()
+                self._cold_items = [int(a) for a in all_ids if int(a) not in hot_set]
+        else:
+            self._item_pop = []
+
+        self._last_recall_meta: LRUCache[str, dict] | None = (
+            LRUCache(capacity=50_000) if track_meta else None)
+
+    def _get_channels(self, uid, budgets):
+        """拉取所有通道的召回结果（单用户版本）"""
+        channels = {}
+        for name, ch in self.channels.items():
+            budget = budgets.get(name, 100)
+            result = ch.recall_one(uid, k=budget)
+            if result:
+                channels[name] = result
+        return channels
+
+    def _union_merge(self, channels, limit):
+        """融合排序（策略分发）"""
+        if self._fusion_strategy == "weighted_score":
+            return self._union_merge_weighted_score(channels, limit)
+        if self._fusion_strategy == "weighted_rrf":
+            return self._union_merge_weighted_rrf(channels, limit)
+        return self._union_merge_consensus(channels, limit)
+
+    def _union_merge_consensus(self, channels, limit):
+        """共识排序：商品按「出现在几个通道」+「最优排名」排序（兼容旧行为）"""
+        consensus = {}
+        for name, lst in channels.items():
+            weight = self._weights.get(name, 1)
+            for rank, item in enumerate(lst):
+                c_int = int(item) if not isinstance(item, int) else item
+                if c_int not in consensus:
+                    consensus[c_int] = {"count": 0, "best_rank": rank, "best_ch": name, "weight_sum": 0}
+                entry = consensus[c_int]
+                entry["count"] += 1
+                entry["weight_sum"] += weight
+                if rank < entry["best_rank"]:
+                    entry["best_rank"] = rank
+                    entry["best_ch"] = name
+
+        items = sorted(consensus.items(),
+                       key=lambda x: (-x[1]["count"], -x[1]["weight_sum"], x[1]["best_rank"]))
+
+        result = [item_id for item_id, _ in items[:limit]]
+
+        recall_meta = None
+        if self._track_meta:
+            recall_meta = {}
+            for global_rank, (item_id, info) in enumerate(items[:limit]):
+                recall_meta[item_id] = {
+                    "channel": info["best_ch"], "rank": global_rank}
+
+        return result, recall_meta
+
+    def _union_merge_weighted_score(self, channels, limit):
+        """加权分数融合：score = Σ weight × (1 - rank / actual_count)"""
+        scores = {}
+        for name, lst in channels.items():
+            weight = self._weights.get(name, 1)
+            n = max(1, len(lst))
+            for rank, item in enumerate(lst):
+                c_int = int(item) if not isinstance(item, int) else item
+                item_score = weight * (1.0 - rank / n)
+                if c_int not in scores:
+                    scores[c_int] = {"score": 0.0, "best_rank": rank, "best_ch": name,
+                                     "count": 0, "weight_sum": 0}
+                entry = scores[c_int]
+                entry["score"] += item_score
+                entry["count"] += 1
+                entry["weight_sum"] += weight
+                if rank < entry["best_rank"]:
+                    entry["best_rank"] = rank
+                    entry["best_ch"] = name
+
+        items = sorted(scores.items(), key=lambda x: -x[1]["score"])
+        result = [item_id for item_id, _ in items[:limit]]
+
+        recall_meta = None
+        if self._track_meta:
+            recall_meta = {}
+            for global_rank, (item_id, info) in enumerate(items[:limit]):
+                recall_meta[item_id] = {
+                    "channel": info["best_ch"], "rank": global_rank}
+
+        return result, recall_meta
+
+    def _union_merge_weighted_rrf(self, channels, limit):
+        """加权 RRF 融合：score = Σ weight / (k + 1 + rank), k=60"""
+        k = 60
+        scores = {}
+        for name, lst in channels.items():
+            weight = self._weights.get(name, 1)
+            for rank, item in enumerate(lst):
+                c_int = int(item) if not isinstance(item, int) else item
+                item_score = weight / (k + 1 + rank)
+                if c_int not in scores:
+                    scores[c_int] = {"score": 0.0, "best_rank": rank, "best_ch": name,
+                                     "count": 0, "weight_sum": 0}
+                entry = scores[c_int]
+                entry["score"] += item_score
+                entry["count"] += 1
+                entry["weight_sum"] += weight
+                if rank < entry["best_rank"]:
+                    entry["best_rank"] = rank
+                    entry["best_ch"] = name
+
+        items = sorted(scores.items(), key=lambda x: -x[1]["score"])
+        result = [item_id for item_id, _ in items[:limit]]
+
+        recall_meta = None
+        if self._track_meta:
+            recall_meta = {}
+            for global_rank, (item_id, info) in enumerate(items[:limit]):
+                recall_meta[item_id] = {
+                    "channel": info["best_ch"], "rank": global_rank}
+
+        return result, recall_meta
+
+    def recall_one(self, user_id: str, limit: int | None = None) -> list[int]:
+        """Union + dedup 召回（单用户）"""
+        if limit is None:
+            limit = RECALL_CANDIDATE_LIMIT
+        uid = str(user_id)
+        budgets = self._budgets
+        channels = self._get_channels(uid, budgets)
+
+        result, recall_meta = self._union_merge(channels, limit)
+        if self._track_meta:
+            self._last_recall_meta.put(uid, recall_meta)
+
+        if len(result) < limit and self._cold_items:
+            used = set(result)
+            cold_pool = [c for c in self._cold_items if c not in used]
+            n_fill = min(limit - len(result), len(cold_pool))
+            if n_fill > 0:
+                result.extend(_random.sample(cold_pool, n_fill))
+
+        return result
+
+    def recall_one_with_meta(self, user_id: str, limit: int | None = None) -> tuple[list[int], dict]:
+        cands = self.recall_one(user_id, limit=limit)
+        return cands, self.get_recall_meta(user_id)
+
+    def get_recall_meta(self, user_id: str) -> dict:
+        if not self._track_meta:
+            return {}
+        return self._last_recall_meta.get(str(user_id)) or {}
+
+    def get_all_recall_meta(self, user_ids: list[str] | None = None) -> dict[str, dict]:
+        if not self._track_meta:
+            return {}
+        if user_ids is not None:
+            user_set = set(user_ids)
+            return {uid: self._last_recall_meta.get(uid) or {}
+                    for uid in user_set if uid in self._last_recall_meta}
+        return dict(self._last_recall_meta.items())
+
+    def get_cache_stats(self) -> dict[str, int | float]:
+        if not self._track_meta:
+            return {"size": 0, "capacity": 0, "hit_rate": 0.0}
+        return self._last_recall_meta.stats()
+
+    def save_recall_cache(self, user_ids: list, cache_dir: str, limit: int = RECALL_CANDIDATE_LIMIT,
+                          cands_dict=None, recall_meta=None):
+        """跑全量召回并缓存到 parquet（cands + meta），供后续训练复用。
+
+        若 cands_dict/recall_meta 已提供，直接写入缓存（跳过 recall_many）。
+        """
+        import os
+        os.makedirs(cache_dir, exist_ok=True)
+
+        if cands_dict is None:
+            cands_dict = self.recall_many(user_ids, limit=limit)
+        if recall_meta is None:
+            recall_meta = self.get_all_recall_meta()
+
+        # 候选列表：一行一用户，article_ids 为 list 列
+        cands_rows = [{"customer_id": uid, "article_ids": aids}
+                      for uid, aids in cands_dict.items()]
+        cands_df = pl.DataFrame(cands_rows)
+        cands_path = os.path.join(cache_dir, "recall_cands.parquet")
+        cands_df.write_parquet(cands_path)
+
+        # 元数据：展开为 (customer_id, article_id, channel, rank)
+        if recall_meta:
+            meta_rows = []
+            for uid, meta in recall_meta.items():
+                for aid, info in meta.items():
+                    meta_rows.append({
+                        "customer_id": uid,
+                        "article_id": int(aid),
+                        "channel": info.get("channel", ""),
+                        "rank": info.get("rank", 0),
+                    })
+            meta_df = pl.DataFrame(meta_rows)
+        else:
+            meta_df = pl.DataFrame(schema={"customer_id": pl.Utf8, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32})
+        meta_path = os.path.join(cache_dir, "recall_meta.parquet")
+        meta_df.write_parquet(meta_path)
+
+        logger.info(f"召回缓存已保存: {len(cands_rows):,} 用户 → {cache_dir}")
+        return cands_dict, recall_meta
+
+    @staticmethod
+    def load_recall_cache(cache_dir: str) -> tuple[dict[str, list[int]], dict[str, dict]]:
+        """从 parquet 加载召回缓存 → (cands_dict, recall_meta)"""
+        import os
+        cands_path = os.path.join(cache_dir, "recall_cands.parquet")
+        meta_path = os.path.join(cache_dir, "recall_meta.parquet")
+
+        cands_df = pl.read_parquet(cands_path)
+        cands_dict = {row["customer_id"]: list(row["article_ids"])
+                      for row in cands_df.iter_rows(named=True)}
+
+        meta_df = pl.read_parquet(meta_path)
+        recall_meta: dict[str, dict] = {}
+        for row in meta_df.iter_rows(named=True):
+            uid = row["customer_id"]
+            if uid not in recall_meta:
+                recall_meta[uid] = {}
+            recall_meta[uid][row["article_id"]] = {
+                "channel": row["channel"], "rank": row["rank"]}
+
+        logger.info(f"召回缓存已加载: {len(cands_dict):,} 用户 ← {cache_dir}")
+        return cands_dict, recall_meta
+
+    @staticmethod
+    def recall_cache_exists(cache_dir: str) -> bool:
+        cands_path = os.path.join(cache_dir, "recall_cands.parquet")
+        meta_path = os.path.join(cache_dir, "recall_meta.parquet")
+        return os.path.exists(cands_path) and os.path.exists(meta_path)
+
+    def recall_many(self, user_ids: list, limit: int = RECALL_CANDIDATE_LIMIT) -> dict[str, list[int]]:
+        """批量多路召回 — Union + dedup（动态适配所有已注入通道）"""
+        budgets = self._budgets
+        result = {}
+        n = len(user_ids)
+        report_every = max(1, n // 10)
+
+        # ── 预计算各通道的批量召回结果 ──
+        channel_results = {}
+        for name, ch in self.channels.items():
+            budget = budgets.get(name, 100)
+
+            # 标准通道: recall_many
+            if hasattr(ch, "recall_many"):
+                channel_results[name] = ch.recall_many(user_ids, k=budget)
+                continue
+
+            # fallback: 逐用户 recall_one
+            batch = {}
+            for uid in user_ids:
+                cands = ch.recall_one(uid, k=budget)
+                if cands:
+                    batch[str(uid)] = cands
+            channel_results[name] = batch
+
+        # ── 逐用户融合 ──
+        for i, uid in enumerate(user_ids):
+            uid_str = str(uid)
+
+            # 收集该用户在各通道的召回结果
+            channels = {}
+            for name in self.channels:
+                if name not in channel_results:
+                    continue
+                stored = channel_results[name]
+                channels[name] = stored.get(uid_str, [])
+
+            merged, meta = self._union_merge(channels, limit)
+
+            # 冷启动注入
+            if len(merged) < limit and self._cold_items:
+                used = set(merged)
+                cold_pool = [c for c in self._cold_items if c not in used]
+                n_fill = min(limit - len(merged), len(cold_pool))
+                if n_fill > 0:
+                    merged.extend(_random.sample(cold_pool, n_fill))
+
+            if merged:
+                result[uid_str] = merged
+                if self._track_meta:
+                    self._last_recall_meta[uid_str] = meta
+
+            if (i + 1) % report_every == 0:
+                logger.info(f"  recall_many: {i + 1:,}/{n:,} ({len(result)} with candidates)")
+
+        return result
+
+    @staticmethod
+    def from_channel_caches(channel_cache_dir: str, history=None, articles=None,
+                            budgets: dict | None = None, weights: dict | None = None,
+                            track_meta=True, fusion_strategy="weighted_rrf"):
+        """从逐通道 parquet 缓存构建 MultiRecallFusion（跳过 recall_many 调用）。
+
+        channel_cache_dir: cache/recall_channels/ 目录，包含 {channel}.parquet 文件
+        budgets: 可选，覆盖默认 budget 分配；同时用于过滤通道（只加载 budgets 中存在的通道）
+        weights: 可选，若未提供 budgets 则用 weights 的 key 过滤
+        """
+        import os as _os
+
+        # 确定要加载的通道集合：budgets 或 weights 的 key 作为白名单
+        allowed = None
+        if budgets:
+            allowed = set(budgets.keys())
+        elif weights:
+            allowed = set(weights.keys())
+
+        channels = {}
+        for f in sorted(_os.listdir(channel_cache_dir)):
+            if not f.endswith(".parquet"):
+                continue
+            ch_name = f.replace(".parquet", "")
+            if allowed is not None and ch_name not in allowed:
+                logger.info(f"  跳过未启用通道: {ch_name}")
+                continue
+            ch_path = _os.path.join(channel_cache_dir, f)
+            channels[ch_name] = CachedChannel(ch_name, ch_path)
+            logger.info(f"  加载通道缓存: {ch_name} ← {ch_path}")
+
+        if not channels:
+            raise FileNotFoundError(f"未找到通道缓存文件: {channel_cache_dir}")
+
+        return MultiRecallFusion(
+            channels=channels, history=history, articles=articles,
+            budgets=budgets, weights=weights, track_meta=track_meta,
+            fusion_strategy=fusion_strategy,
+        )
+
+
+class CachedChannel:
+    """从 parquet 缓存加载的召回通道（只读），兼容 recall_many(uids, k) 接口
+
+    使用 LazyFrame 扫表 + 按需 collect，避免预加载全量 parquet（单通道 ~23 GB → ~0 预加载）。
+    """
+
+    def __init__(self, name: str, cache_path: str):
+        self.name = name
+        self._path = cache_path
+        self._lazy_df = pl.scan_parquet(cache_path)
+        self._cache = LRUCache[str, list[int]](capacity=50000)
+
+    def recall_many(self, user_ids: list, k: int = 300) -> dict[str, list[int]]:
+        result = {}
+        uncached = []
+        for uid in user_ids:
+            uid_str = str(uid)
+            cached = self._cache.get(uid_str)
+            if cached is not None:
+                result[uid_str] = cached[:k]
+            else:
+                uncached.append(uid_str)
+
+        if uncached:
+            uncached_set = set(uncached)
+            grouped = (
+                self._lazy_df
+                .filter(pl.col("user_id").is_in(uncached_set))
+                .sort(["user_id", "rank"])
+                .group_by("user_id")
+                .agg(pl.col("article_id"))
+                .collect()
+            )
+            found = set()
+            for row in grouped.iter_rows(named=True):
+                uid = str(row["user_id"])
+                aids = [int(a) for a in row["article_id"]]
+                result[uid] = aids[:k]
+                self._cache.put(uid, aids)  # 缓存完整列表，retrieval 时按 k 切片
+                found.add(uid)
+            for uid in uncached:
+                if uid not in found:
+                    result[uid] = []
+
+        return result
+
+    def recall_one(self, user_id, k: int = 300) -> list[int]:
+        results = self.recall_many([user_id], k=k)
+        return results.get(str(user_id), [])
+
+
+def get_popular_items(history, top_n=100):
+    """全站热门商品"""
+    return list(history["article_id"].value_counts().head(top_n)["article_id"])

@@ -1,0 +1,45 @@
+{
+  "n_users": 2000,
+  "n_gt_items": 6402,
+  "union_recall": 0.13542642924086223,
+  "union_hits": 867,
+  "zero_recall_pct": 69.5,
+  "avg_candidates": 270.0,
+  "channels": {
+    "rule": {
+      "recall": 0.1535,
+      "hits": 983,
+      "total_gt": 6402,
+      "zero_recall": "1340/2000 (67.0%)"
+    },
+    "trend": {
+      "recall": 0.0609,
+      "hits": 390,
+      "total_gt": 6402,
+      "zero_recall": "1680/2000 (84.0%)"
+    },
+    "cf": {
+      "recall": 0.0695,
+      "hits": 445,
+      "total_gt": 6402,
+      "zero_recall": "1654/2000 (82.7%)"
+    },
+    "repurchase": {
+      "recall": 0.0384,
+      "hits": 246,
+      "total_gt": 6402,
+      "zero_recall": "1818/2000 (90.9%)"
+    },
+    "ubcf": {
+      "recall": 0.0348,
+      "hits": 223,
+      "total_gt": 6402,
+      "zero_recall": "1831/2000 (91.5%)"
+    }
+  },
+  "best_channel": "rule",
+  "union_lift_pct": -11.8,
+  "build_time_s": 325.0,
+  "recall_time_s": 2.2,
+  "total_time_s": 341.0
+}

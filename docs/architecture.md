@@ -1,0 +1,325 @@
+# H&M 推荐系统架构文档
+
+## 1. 项目概览
+
+两阶段推荐系统：**多路召回 → LightGBM 排序**。
+
+- 数据规模：105K 商品、1.37M 用户、31.8M 交易记录
+- 技术栈：Polars（数据处理）、LightGBM（排序+重排）、Optuna（调参）、Gensim（嵌入）、PyTorch（双塔/内容）、SentenceTransformers
+
+---
+
+## 2. 目录结构
+
+```
+H&M/
+├── CLAUDE.md                              # AI 协作规则（本文件也需遵守）
+├── data/                                  # 原始 CSV（不纳入版本控制）
+├── docs/
+│   └── architecture.md                    # 本文档
+├── output/
+│   ├── cache/                             # eval 模式缓存（train/valid 切分）
+│   │   ├── channels/                      # 通道状态缓存（sim_matrix, 模型权重等）
+│   │   │   └── reranker/                   # 通道内重排模型 (*_reranker_v2.pkl)
+│   │   ├── features/                      # Feature Store parquet
+│   │   ├── recall/                        # 融合召回结果缓存
+│   │   └── recall_channels/              # 各通道逐用户候选 parquet
+│   ├── cache_full/                        # 生产模式缓存（全量数据，无切分）
+│   │   └── ...（目录结构同 cache/）
+│   ├── experiments/                       # 实验日志（config + metrics + SHAP）
+│   ├── lgb_model.txt                      # 训练好的 LightGBM 模型
+│   └── submission.csv                     # Kaggle 提交文件
+├── scripts/
+│   ├── run_recall.py                      # 融合召回入口（支持 --full）
+│   ├── prepare_features.py                # 特征构建入口
+│   ├── train.py                           # 模型训练入口（支持 5 折 CV）
+│   ├── predict.py                         # 预测 / 提交生成
+│   ├── evaluate.py                        # 端到端评估
+│   ├── eval_channels.py                   # 逐通道 Recall 评估
+│   ├── tune_recall.py                     # Optuna 调参（budget + weight）
+│   └── recall_channels/                   # 逐通道缓存生成脚本
+│       ├── _base.py                       # 共享基类（prepare_data, save）
+│       ├── recall_rule.py
+│       ├── recall_price_range.py
+│       ├── recall_global_hot.py
+│       ├── recall_profile.py
+│       ├── recall_repurchase.py
+│       ├── recall_cooccurrence.py
+│       ├── recall_item2vec.py
+│       ├── recall_item_attribute.py
+│       ├── recall_trending.py
+│       ├── recall_complement.py
+│       ├── recall_als.py
+│       ├── recall_two_tower.py
+│       ├── recall_content.py
+│       ├── recall_geo.py
+│       ├── recall_svd.py
+│       └── rerank_eval.py                   # 通道内重排评估+训练
+└── src/hm_recommender/
+    ├── config.py                          # 所有全局常量
+    ├── experiment.py                      # ChannelRegistry + FeatureGroupConfig
+    ├── features.py                        # FeatureBuilder (~1400 行)
+    ├── pipeline.py                        # CV + 提交生成编排
+    ├── data/
+    │   ├── loader.py                      # CSV 加载 + 内存优化
+    │   └── cleaner.py                     # Customer/Article/Transaction 清洗器
+    ├── recall/
+    │   ├── base.py                        # AbstractRecallChannel
+    │   ├── user_index.py                  # 共享 UserIndex (str→int 映射 + 购买历史)
+    │   ├── fusion.py                      # MultiRecallFusion + CachedChannel
+    │   ├── rule.py                        # 通道：规则（品类热门）
+    │   ├── price_range.py                 # 通道：价格区间热门
+    │   ├── global_hot.py                  # 通道：全局热门 [已禁用]
+    │   ├── profile.py                     # 通道：用户画像
+    │   ├── repurchase.py                  # 通道：复购
+    │   ├── cooccurrence.py                # 通道：Item-based CF (Jaccard)
+    │   ├── item2vec.py                    # 通道：Word2Vec 序列嵌入
+    │   └── item_attribute.py              # 通道：物品属性匹配 [已禁用]
+│   │   ├── trending.py                    # 通道：时间衰减流行度
+│   │   ├── complement.py                  # 通道：同交易互补 (Lift)
+│   │   ├── als.py                         # 通道：ALS 矩阵分解 [已弃用]
+│   │   ├── two_tower.py                   # 通道：双塔模型 [待优化]
+│   │   ├── content.py                     # 通道：文本语义 [已弃用]
+│   │   ├── geo.py                         # 通道：区域热度 [已弃用]
+│   │   └── svd.py                         # 通道：SVD [已弃用]
+    ├── models/
+    │   ├── ranker.py                      # LightGBM LambdaRank
+    │   └── training.py                    # TrainingSampleBuilder（正负采样）
+    ├── evaluation/
+    │   └── metrics.py                     # MAP@K, Recall@K, AP@K
+    └── utils/
+        ├── logging_config.py              # 结构化日志
+        ├── lru_cache.py                   # LRU 缓存
+        └── memory.py                      # 内存追踪
+```
+
+---
+
+## 3. 核心架构：双缓存模式
+
+### 3.1 概念
+
+| 维度 | eval 模式（`full=False`） | 生产模式（`full=True`） |
+|------|--------------------------|------------------------|
+| **数据切分** | 历史 = 最后 7 天之前，验证 = 最后 7 天 | 全量数据（无切分） |
+| **目标用户** | 验证周有购买的用户 | 全部 1.37M 用户 |
+| **缓存目录** | `output/cache/` | `output/cache_full/` |
+| **用途** | 评估、调参、实验 | 生成 Kaggle 提交 |
+| **关键函数** | `get_cache_dirs(full=False)` | `get_cache_dirs(full=True)` |
+
+### 3.2 硬性规则
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  eval 脚本（评估/调参）        →  只能读 output/cache/         │
+│  production 脚本（提交/全量）  →  只能读 output/cache_full/     │
+│  两者永远不能交叉！                                              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+- `eval_channels.py`、`tune_recall.py`、`evaluate.py` → **必须** `full=False`
+- `predict.py --full`、`run_recall.py --full` → `full=True`
+- 修改通道代码后 → 要先重建 **eval** 缓存再评估，不要用 full 缓存凑合
+
+### 3.3 为什么会数据泄漏
+
+eval 模式要求 **UserIndex 不包含验证周数据**，否则：
+
+- `repurchase`: 直接把验证周商品作为"历史复购"返回 → 虚高
+- `item2vec`: 验证周商品参与 embedding 平均 → 虚高
+- `cooccurrence`: 验证周商品被标记为 seed 后排除 → 反向压低
+- `rule/profile/price_range`: 用户画像/偏好被验证周数据污染 → 虚高
+
+**结论：评估时使用 full 模式缓存 = 全部指标无效。**
+
+---
+
+## 4. 数据流
+
+```
+articles.csv  customers.csv  transactions.csv
+     │              │              │
+     └──────────────┴──────────────┘
+                    │
+            [load_data()]  ← 列裁剪 + dtype 压缩
+                    │
+            [Cleaner.transform()]  ← 缺失值填充 + 异常价格 + TF-IDF
+                    │
+         ┌──────────┴──────────┐
+         │  eval: 时间切分     │  full: 全量作为历史
+         │  历史=最后7天前     │
+         │  验证=最后7天       │
+         └──────────┴──────────┘
+                    │
+            [UserIndex]  ← 所有通道共享（str→int uid + 购买列表）
+                    │
+     ┌──────────────┼──────────────┐
+     │              │              │
+   规则          复购          Item2Vec  ... （8 个通道并行召回）
+     │              │              │
+     └──────────────┼──────────────┘
+                    │
+         [Channel Re-ranker]  ← LightGBM 二分类器，每个通道独立
+           → 重排通道内 top-300 候选
+                    │
+        [MultiRecallFusion.recall_many()]
+          → RRF 共识排序 → 去重 → cap at RECALL_CANDIDATE_LIMIT
+                    │
+        [FeatureBuilder.build_pair_features()]
+          → 商品特征 + 用户特征 + 交叉特征 + 召回元数据 + 复购
+                    │
+        [TrainingSampleBuilder]
+          → 正样本（GT ∩ 候选） + 负样本 1:100
+                    │
+        [LGBMRanker.fit()]  ← LambdaRank
+                    │
+        [predict → top K → Submission]
+```
+
+---
+
+## 5. 召回通道
+
+### 5.1 活跃通道（8 个）
+
+| 通道 | 类 | R@100 | R@300 | 特点 |
+|------|-----|-------|-------|------|
+| `trending` | `TrendingRecall` | 9.82% | 19.81% | 时间衰减流行度 + 品类过滤，最强单通道 |
+| `profile` | `UserProfileRecall` | 9.80% | 12.99% | 年龄/会员/时尚度分组热门 |
+| `rule` | `CandidateGenerator` | 8.14% | 16.67% | 用户历史品类 → 热门商品 |
+| `price_range` | `PriceRangeRecall` | 6.49% | 14.33% | 25 分位数桶，价格偏好匹配 |
+| `repurchase` | `RepurchaseRecall` | 4.82% | 4.92% | 历史购买按频次×时间衰减排序 |
+| `cooccurrence` | `CooccurrenceRecall` | 3.71% | 6.69% | Item-Jaccard 共现矩阵 |
+| `item2vec` | `Item2VecRecall` | 3.70% | 6.08% | Word2Vec 序列嵌入 + 余弦相似 |
+| `complement` | `ComplementRecall` | 3.47% | 7.23% | 同交易互补 (Lift) |
+
+### 5.2 已弃用通道
+
+| 通道 | R@300 | 弃用原因 |
+|------|-------|----------|
+| ALS | 5.44% | 纯矩阵分解，无特征侧信息 |
+| Two-Tower v1 | 2.32% | 双塔神经网络，特征信号不足 |
+| Content | 2.15% | detail_desc 重复严重，语义区分弱 |
+| SVD | 2.04% | 太弱 |
+| Geo | 0.34% | 区域时尚差异极小 |
+| item_attribute | 1.63% | 几乎无用 |
+| global_hot | 0.44% | 全员相同，无个性化 |
+
+### 5.3 通道内重排序
+
+每个活跃通道训练独立 LightGBM 二分类器，对通道 top-300 候选内部重排：
+
+```
+召回通道 top-300 → [重排器] → 重排 top-300 → 融合
+                        ↑
+              (user, item) 特征 + GT 标签
+```
+
+| 通道 | R@50 提升 | 模型路径 |
+|------|----------|----------|
+| cooccurrence | +93.3% | channels/reranker/cooccurrence_reranker_v2.pkl |
+| complement | +69.9% | channels/reranker/complement_reranker_v2.pkl |
+| price_range | +25.1% | channels/reranker/price_range_reranker_v2.pkl |
+| item2vec | +43.2% | channels/reranker/item2vec_reranker_v2.pkl |
+| rule | +20.1% | channels/reranker/rule_reranker_v2.pkl |
+| trending | +13.8% | channels/reranker/trending_reranker_v2.pkl |
+| repurchase | +3.0% | channels/reranker/repurchase_reranker_v2.pkl |
+| profile | -9.1% | 未缓存（退化） |
+
+通道注册在 `experiment.py` → `ChannelRegistry._CHANNEL_DEFS`，包含 budget、weight、enabled 三个关键字段。
+
+缓存层级：
+1. **State cache**（`cache/channels/{name}/`）：通道训练结果（共现矩阵、Word2Vec 模型等），构建代价高
+2. **Recall cache**（`cache/recall_channels/{name}.parquet`）：逐用户候选列表（user_id, article_id, rank）
+3. **Re-ranker cache**（`cache/channels/reranker/{name}_reranker_v2.pkl`）：LightGBM 重排模型
+
+---
+
+## 6. 融合机制
+
+`MultiRecallFusion._union_merge()` — 共识排序：
+
+```
+排序优先级：共识数 DESC → 权重和 DESC → 最优排名 ASC
+```
+
+1. 各通道按 budget 召回 N 个候选
+2. 合并所有候选，统计每个 item：出现在几个通道、总权重、最优排名
+3. 按共识数降序排列，截断至 `RECALL_CANDIDATE_LIMIT`
+
+问题：共识排序压制单通道的独特推荐（如 item2vec 独到的候选因"共识数=1"被排到末尾）。
+
+---
+
+## 7. 关键配置常量 (`config.py`)
+
+| 常量 | 值 | 说明 |
+|------|-----|------|
+| `TOP_K` | 12 | 最终推荐数量 |
+| `VALID_DAYS` | 7 | 验证窗口天数 |
+| `RECALL_CACHE_K` | 300 | 每个通道缓存候选数 |
+| `RECALL_CANDIDATE_LIMIT` | 100 | 融合后候选池上限 |
+| `RANDOM_SEED` | 610 | 全局随机种子 |
+| `NEG_SAMPLING_RATIO` | 100 | 负正样本比 |
+| `LGB_NUM_ROUNDS` | 1000 | LightGBM 最大迭代 |
+| `LGB_EARLY_STOPPING` | 30 | 早停轮次 |
+
+---
+
+## 8. 脚本速查
+
+| 脚本 | 用途 | 模式要求 |
+|------|------|----------|
+| `run_recall.py` | 构建融合召回 + 写入缓存 | `--full` 开关控制 |
+| `prepare_features.py` | 预计算特征 → Feature Store | 自动检测 |
+| `train.py` | 训练 LGBMRanker | 支持 `--cv` 5 折交叉验证 |
+| `predict.py` | 生成预测 | `--full` 切换提交/评估 |
+| `evaluate.py` | 端到端评估 MAP@12 | **eval 模式** |
+| `eval_channels.py` | 逐通道 Recall@K | **eval 模式**（禁止 full） |
+| `tune_recall.py` | Optuna 调参 budget+weight | **eval 模式**（禁止 full） |
+| `recall_channels/recall_*.py` | 生成单通道缓存 | `--full` 开关控制 |
+
+---
+
+## 9. 工作流
+
+### 日常实验流程
+
+```bash
+# 1. 构建/更新 eval 模式通道缓存
+python scripts/recall_channels/recall_rule.py
+python scripts/recall_channels/recall_cooccurrence.py
+# ... 全部 8 个启用通道
+
+# 2. 评估各通道
+python scripts/eval_channels.py
+
+# 3. 训练通道内重排器
+python scripts/recall_channels/rerank_eval.py --channel rule
+# ... 逐通道训练（profile 除外）
+
+# 4. 调参
+python scripts/tune_recall.py
+
+# 5. 更新 experiment.py 中的 budget/weight
+
+# 6. 端到端评估
+python scripts/evaluate.py
+```
+
+### 生产提交流程
+
+```bash
+# 1. 构建 full 模式通道缓存
+python scripts/recall_channels/recall_rule.py --full
+# ... 全部通道
+
+# 2. 构建特征
+python scripts/prepare_features.py --full
+
+# 3. 训练模型
+python scripts/train.py --full
+
+# 4. 生成提交
+python scripts/predict.py --full
+```

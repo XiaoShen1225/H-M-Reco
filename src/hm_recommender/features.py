@@ -1,0 +1,1614 @@
+"""
+特征构建器（Stage 2: 排序）— Polars 后端 + Feature Store (Parquet 磁盘缓存)
+来源: hm_recommender_analysis.ipynb cell-9, midterm_overview.md 51维特征体系
+
+Feature Store 架构：
+  - 商品级表（~10 万行）→ 常驻内存（~30 MB）
+  - 用户级表（~137 万行）→ 写入排序 Parquet，build_pair_features 时按 batch 谓词下推读取
+"""
+import warnings
+import json
+import pickle
+import os
+import pathlib
+from datetime import timedelta
+import numpy as np
+import polars as pl
+from sklearn.base import BaseEstimator, TransformerMixin
+from .utils import get_logger
+from .config import DROPPED_FEATURES
+
+logger = get_logger(__name__)
+
+
+class FeatureBuilder(BaseEstimator, TransformerMixin):
+    """为 (user, item) 对构建特征矩阵"""
+
+    def __init__(self, articles=None, customers=None, history=None, store_dir=None):
+        self.articles = articles
+        self.customers = customers
+        self.history = history
+        self._store_dir = store_dir  # Feature Store Parquet 缓存目录
+
+        self._item_stats = None
+        self._user_stats = None
+        self._fav_map = None
+        self._type_code_map = None
+        self._cust_code_map = None
+        self._global_stats = None
+        self._article_price_map = None
+        self._user_avg_price_map = None
+        self._article_attr_map = None
+        self.feature_names_ = None
+        # join-ready DataFrames (替代 map_elements)
+        self._article_price_df = None
+        self._user_price_df = None
+        self._fav_df = None
+        self._article_attr_df = None
+        self._article_code_df = None
+        self._cust_profile_df = None
+        # 用户-品类交互
+        self._user_cat_df = None
+        self._cat_cols = []
+        # 季节特征
+        self._item_season_df = None
+        self._user_season_df = None
+        self._user_season_div_df = None
+        self._current_season = None
+        self._season_features = {"enabled": False}
+        # 复购特征
+        self._user_item_last_date = None  # {user_id: {article_id: last_date}}
+        self._user_item_dates_df = None   # join-ready DF
+        # 用户特征宽表（合并 5 个用户侧表，一次 join 替代 5 次）
+        self._user_feat_df = None
+        # 商品特征宽表（合并 4 个商品侧表，一次 join 替代 4 次）
+        self._article_feat_df = None
+        # 召回通道来源特征
+        from .experiment import ChannelRegistry
+        _ch_names = ChannelRegistry().enabled_names()
+        self._recall_feature_names = [
+            f"recall_channel_{ch}" for ch in _ch_names
+        ] + [f"recall_rank_{ch}" for ch in _ch_names]
+        # Feature Store: Parquet 文件路径（大型用户级表）
+        self._fs_paths = {}
+
+        if articles is not None and history is not None:
+            self._precompute()
+
+    @classmethod
+    def from_cache(cls, store_dir, articles=None, customers=None, history=None):
+        """从 Feature Store 加载预计算统计量，跳过 _precompute()（~122s → 0s）
+
+        用法:
+            feat = FeatureBuilder.from_cache(FEAT_STORE_DIR, a_clean, c_clean, h_clean)
+        """
+        import time as _time
+        t0 = _time.time()
+
+        obj = cls.__new__(cls)
+        # 初始化所有属性为 None（同 __init__）
+        obj.articles = articles
+        obj.customers = customers
+        obj.history = history
+        obj._store_dir = store_dir
+        obj._item_stats = None
+        obj._user_stats = None
+        obj._fav_map = None
+        obj._type_code_map = None
+        obj._cust_code_map = None
+        obj._global_stats = None
+        obj._article_price_map = None
+        obj._user_avg_price_map = None
+        obj._article_attr_map = None
+        obj.feature_names_ = None
+        obj._article_price_df = None
+        obj._user_price_df = None
+        obj._fav_df = None
+        obj._article_attr_df = None
+        obj._article_code_df = None
+        obj._cust_profile_df = None
+        obj._user_cat_df = None
+        obj._cat_cols = []
+        obj._item_season_df = None
+        obj._user_season_df = None
+        obj._user_season_div_df = None
+        obj._current_season = None
+        obj._season_features = {"enabled": False}
+        obj._user_item_last_date = None
+        obj._user_item_dates_df = None
+        obj._user_feat_df = None
+        from .experiment import ChannelRegistry
+        _ch_names = ChannelRegistry().enabled_names()
+        obj._recall_feature_names = [
+            f"recall_channel_{ch}" for ch in _ch_names
+        ] + [f"recall_rank_{ch}" for ch in _ch_names]
+        obj._fs_paths = {}
+        obj._user_stats_cache = None
+        obj._cust_age_median = 30
+        obj._ref_date = None
+        obj._article_type_lookups = {}
+        obj._cust_profile_lookups = {}
+        obj._type_lookup_cols = []
+        obj._cust_code_cols = []
+
+        # 重建 _fs_paths：检查 Feature Store 中存在哪些 Parquet 文件
+        _table_names = ["user_stats", "user_feat", "user_price", "fav", "cust_profile",
+                        "user_item_dates", "user_season", "user_season_div", "user_cat"]
+        if store_dir and os.path.isdir(store_dir):
+            for name in _table_names:
+                path = os.path.join(store_dir, f"{name}.parquet")
+                if os.path.exists(path):
+                    obj._fs_paths[name] = path
+
+        # 加载预计算统计量（需要 _store_dir 和 _fs_paths 已设置）
+        obj.load_precomputed(store_dir)
+        logger.info(f"  FeatureBuilder 从缓存加载 ({_time.time()-t0:.1f}s)")
+        return obj
+
+    # ── 预计算 ────────────────────────────────────────────
+
+    def _precompute(self) -> None:
+        """预计算所有统计量（Polars lazy + streaming 分批处理，降低内存峰值）"""
+        import time as _time
+        h = self.history
+        max_date = h["t_dat"].max()
+        self._ref_date = max_date
+        logger.info(f"  FeatureBuilder: 开始预计算 (history={len(h):,} 行)...")
+
+        # ── 商品热度特征 ──
+        t0 = _time.time()
+        item_stats = (
+            h.lazy().group_by("article_id")
+            .agg(pl.len().alias("item_sales_count"))
+            .collect(streaming=True)
+        )
+
+        for d in [7, 14, 30, 60, 90]:
+            cutoff = max_date - timedelta(days=d)
+            window = (
+                h.lazy()
+                .filter(pl.col("t_dat") >= cutoff)
+                .group_by("article_id")
+                .agg(pl.len().alias(f"item_sales_{d}d"))
+                .collect(streaming=True)
+            )
+            item_stats = item_stats.join(window, on="article_id", how="left")
+
+        uc = (
+            h.lazy().group_by("article_id")
+            .agg(pl.col("customer_id").n_unique().alias("item_unique_customers"))
+            .collect(streaming=True)
+        )
+        item_stats = item_stats.join(uc, on="article_id", how="left")
+
+        span = (
+            h.lazy().group_by("article_id")
+            .agg(
+                (pl.col("t_dat").max() - pl.col("t_dat").min())
+                .dt.total_days().cast(pl.Int32).alias("item_active_span")
+            )
+            .collect(streaming=True)
+        )
+        item_stats = item_stats.join(span, on="article_id", how="left")
+
+        days_since = (
+            h.lazy().group_by("article_id")
+            .agg(
+                ((max_date - pl.col("t_dat").max()).dt.total_days())
+                .cast(pl.Int32).alias("item_days_since_last")
+            )
+            .collect(streaming=True)
+        )
+        item_stats = item_stats.join(days_since, on="article_id", how="left")
+
+        item_stats = item_stats.fill_null(0)
+
+        for d in [7, 14, 30]:
+            col = f"item_sales_{d}d"
+            if col in item_stats.columns:
+                item_stats = item_stats.with_columns(
+                    pl.col(col).rank(descending=True).alias(f"item_rank_{d}d")
+                )
+
+        # 商品首次销售距今天数（冷启动信号：区分新品无销量 vs 滞销品）
+        first_sale = (
+            h.lazy().group_by("article_id")
+            .agg(
+                ((max_date - pl.col("t_dat").min()).dt.total_days())
+                .cast(pl.Int32).alias("item_days_since_first_sale")
+            )
+            .collect(streaming=True)
+        )
+        item_stats = item_stats.join(first_sale, on="article_id", how="left")
+
+        # 价格在同类目中的 z-score 和百分位（绝对价格无意义，类目内相对价格才有区分度）
+        if "price" in self.articles.columns and "product_type_name" in self.articles.columns:
+            art_with_type = self.articles.select([
+                pl.col("article_id").cast(pl.Int32),
+                pl.col("price").cast(pl.Float32),
+                pl.col("product_type_name").cast(pl.Utf8),
+            ])
+            price_type_stats = (
+                art_with_type.lazy()
+                .group_by("product_type_name")
+                .agg([
+                    pl.col("price").mean().alias("_type_price_mean"),
+                    pl.col("price").std().fill_null(0.0).alias("_type_price_std"),
+                ])
+                .collect(streaming=True)
+            )
+            pws = art_with_type.join(price_type_stats, on="product_type_name", how="left")
+            pws = pws.with_columns(
+                ((pl.col("price") - pl.col("_type_price_mean"))
+                 / pl.col("_type_price_std").fill_null(1.0))
+                  .alias("price_zscore_in_type"),
+                ((pl.col("price").rank() - 1)
+                 / (pl.col("price").count() - 1).fill_null(1.0))
+                  .over("product_type_name")
+                  .alias("price_percentile_in_type"),
+            )
+            price_feats = pws.select([
+                pl.col("article_id"),
+                pl.col("price_zscore_in_type").cast(pl.Float32),
+                pl.col("price_percentile_in_type").cast(pl.Float32),
+            ])
+            item_stats = item_stats.join(price_feats, on="article_id", how="left")
+
+        # 压缩数值 dtype: Int64→Int32（~100K 行，每列省 4 字节），常驻内存节省 ~30 MB
+        item_stats = item_stats.with_columns(
+            pl.col(c).cast(pl.Int32) for c in item_stats.columns
+            if c != "article_id" and item_stats[c].dtype == pl.Int64
+        )
+        self._item_stats = item_stats
+        logger.info(f"    item_stats: {len(item_stats):,} 行 ({_time.time()-t0:.1f}s)")
+
+        # ── 全局统计 ──
+        self._global_stats = {
+            "total_sales": len(h),
+            "total_users": h["customer_id"].n_unique(),
+            "total_items": h["article_id"].n_unique(),
+            "avg_item_price": h["price"].mean() if "price" in h.columns else 0,
+        }
+
+        # ── 季节特征 ──
+        self._season_features = {}
+        if "season" in h.columns:
+            current_month = max_date.month
+            season_map = {1:"Winter",2:"Winter",3:"Spring",4:"Spring",5:"Spring",
+                         6:"Summer",7:"Summer",8:"Summer",9:"Autumn",10:"Autumn",
+                         11:"Autumn",12:"Winter"}
+            self._current_season = season_map.get(current_month, "Unknown")
+
+            # 商品季节热度: 每个商品在哪个季节卖得最好
+            item_top_season = (
+                h.lazy().group_by(["article_id", "season"])
+                .len()
+                .sort(["article_id", "len"], descending=[False, True])
+                .unique(subset=["article_id"], keep="first")
+                .select(["article_id", pl.col("season").alias("item_top_season")])
+                .collect(streaming=True)
+            )
+            self._item_season_df = item_top_season.with_columns(
+                pl.col("article_id").cast(pl.Int32)
+            )
+
+            # 用户季节偏好: 每个用户在哪个季节买得最多
+            user_top_season = (
+                h.lazy().group_by(["customer_id", "season"])
+                .len()
+                .sort(["customer_id", "len"], descending=[False, True])
+                .unique(subset=["customer_id"], keep="first")
+                .select(["customer_id", pl.col("season").alias("user_fav_season")])
+                .collect(streaming=True)
+            )
+            self._user_season_df = user_top_season.with_columns(
+                pl.col("customer_id").cast(pl.Utf8)
+            )
+
+            # 用户季节多样性: 用户跨越几个季节购买
+            user_season_diversity = (
+                h.lazy().group_by("customer_id")
+                .agg(pl.col("season").n_unique().alias("user_season_diversity"))
+                .collect(streaming=True)
+            )
+            self._user_season_div_df = user_season_diversity.with_columns(
+                pl.col("customer_id").cast(pl.Utf8)
+            )
+
+            self._season_features["enabled"] = True
+        else:
+            self._item_season_df = None
+            self._user_season_df = None
+            self._user_season_div_df = None
+            self._current_season = None
+            self._season_features["enabled"] = False
+
+        # ── 用户活跃特征 ──
+        t1 = _time.time()
+        user_stats = (
+            h.lazy().group_by("customer_id")
+            .agg(pl.len().alias("user_item_count"))
+            .collect(streaming=True)
+        )
+
+        u_span = (
+            h.lazy().group_by("customer_id")
+            .agg(
+                (pl.col("t_dat").max() - pl.col("t_dat").min())
+                .dt.total_days().cast(pl.Int32).alias("user_days_active")
+            )
+            .collect(streaming=True)
+        )
+        user_stats = user_stats.join(u_span, on="customer_id", how="left")
+
+        u_days_since = (
+            h.lazy().group_by("customer_id")
+            .agg(
+                ((max_date - pl.col("t_dat").max()).dt.total_days())
+                .cast(pl.Int32).alias("user_days_since_last")
+            )
+            .collect(streaming=True)
+        )
+        user_stats = user_stats.join(u_days_since, on="customer_id", how="left")
+
+        for d in [7, 14, 30, 60, 90]:
+            cutoff = max_date - timedelta(days=d)
+            window = (
+                h.lazy()
+                .filter(pl.col("t_dat") >= cutoff)
+                .group_by("customer_id")
+                .agg(pl.len().alias(f"user_sales_{d}d"))
+                .collect(streaming=True)
+            )
+            user_stats = user_stats.join(window, on="customer_id", how="left")
+
+        user_stats = user_stats.fill_null(0)
+        user_stats = user_stats.with_columns(
+            pl.when(pl.col("user_item_count") > 1)
+              .then(pl.col("user_days_active") / (pl.col("user_item_count") - 1))
+              .otherwise(0.0)
+              .alias("user_avg_interval")
+        )
+
+        # 用户首次购买距今天数（用户资历/忠诚度）
+        u_since_first = (
+            h.lazy().group_by("customer_id")
+            .agg(
+                ((max_date - pl.col("t_dat").min()).dt.total_days())
+                .cast(pl.Int32).alias("user_days_since_first")
+            )
+            .collect(streaming=True)
+        )
+        user_stats = user_stats.join(u_since_first, on="customer_id", how="left")
+
+        # 用户平均购物篮大小（单次购买件数）
+        basket_sizes = (
+            h.lazy().group_by(["customer_id", "t_dat"])
+            .agg(pl.len().alias("_bs"))
+            .group_by("customer_id")
+            .agg(pl.col("_bs").mean().alias("user_basket_size_avg"))
+            .collect(streaming=True)
+        )
+        user_stats = user_stats.join(basket_sizes, on="customer_id", how="left")
+
+        # 购买频率趋势：近期(30d) vs 前期(30-90d)，>1=加速，<1=减速
+        freq_recent = (
+            h.lazy().filter(pl.col("t_dat") >= max_date - timedelta(days=30))
+            .group_by("customer_id").agg(pl.len().alias("_freq_recent"))
+        )
+        freq_earlier = (
+            h.lazy().filter(
+                (pl.col("t_dat") >= max_date - timedelta(days=90))
+                & (pl.col("t_dat") < max_date - timedelta(days=30))
+            )
+            .group_by("customer_id").agg(pl.len().alias("_freq_earlier"))
+        )
+        freq_trend = (
+            freq_recent.join(freq_earlier, on="customer_id", how="outer")
+            .fill_null(0)
+            .with_columns(
+                (pl.col("_freq_recent") / (pl.col("_freq_earlier") + 1))
+                  .cast(pl.Float32)
+                  .alias("user_purchase_freq_trend")
+            )
+            .select(["customer_id", "user_purchase_freq_trend"])
+            .collect(streaming=True)
+        )
+        user_stats = user_stats.join(freq_trend, on="customer_id", how="left")
+
+        # 用户品类熵（购买多样性，基于 product_type_name 的香农熵）
+        if "product_type_name" in self.articles.columns:
+            art_types = self.articles.select([
+                pl.col("article_id"),
+                pl.col("product_type_name").cast(pl.Utf8),
+            ])
+            h_types = h.select(["customer_id", "article_id"]).join(
+                art_types, on="article_id", how="inner"
+            )
+            type_counts = (
+                h_types.lazy()
+                .group_by(["customer_id", "product_type_name"])
+                .agg(pl.len().alias("_n"))
+                .collect(streaming=True)
+            )
+            user_totals = (
+                type_counts.lazy()
+                .group_by("customer_id")
+                .agg(pl.col("_n").sum().alias("_total"))
+                .collect()
+            )
+            tc_with_total = type_counts.join(user_totals, on="customer_id")
+            tc_with_total = tc_with_total.with_columns(
+                (pl.col("_n").cast(pl.Float64) / pl.col("_total").cast(pl.Float64)).alias("_p")
+            )
+            tc_with_total = tc_with_total.with_columns(
+                pl.when(pl.col("_p") > 0)
+                  .then(-pl.col("_p") * pl.col("_p").log(2))
+                  .otherwise(0.0)
+                  .alias("_entropy_term")
+            )
+            user_entropy = (
+                tc_with_total.lazy()
+                .group_by("customer_id")
+                .agg(pl.col("_entropy_term").sum().alias("user_category_entropy"))
+                .collect()
+            )
+            user_stats = user_stats.join(
+                user_entropy.select([
+                    pl.col("customer_id").cast(pl.Utf8),
+                    pl.col("user_category_entropy").cast(pl.Float32),
+                ]),
+                on="customer_id", how="left"
+            )
+
+        self._user_stats = user_stats
+        # 压缩 dtype: Int64→Int32, Float64→Float32（节省 ~50 MB）
+        self._user_stats = self._user_stats.with_columns(
+            pl.col(c).cast(pl.Int32) for c in self._user_stats.columns
+            if c != "customer_id" and self._user_stats[c].dtype == pl.Int64
+        )
+        self._user_stats = self._user_stats.with_columns(
+            pl.col(c).cast(pl.Float32) for c in self._user_stats.columns
+            if c != "customer_id" and self._user_stats[c].dtype == pl.Float64
+        )
+        logger.info(f"    user_stats: {len(user_stats):,} 行 ({_time.time()-t1:.1f}s)")
+
+        # ── 复购数据: 直接构建 DataFrame，跳过中间 dict（节省 5-8 GB）──
+        repurchase_agg = (
+            h.lazy().group_by(["customer_id", "article_id"])
+            .agg(pl.col("t_dat").max().alias("_rp_last_date"))
+            .collect(streaming=True)
+        )
+        self._user_item_dates_df = repurchase_agg.select([
+            pl.col("customer_id").cast(pl.Utf8),
+            pl.col("article_id").cast(pl.Int32),
+            pl.col("_rp_last_date"),
+        ])
+        self._user_item_last_date = None  # 不再使用，保持兼容
+
+        # ── 预计算价格 DataFrame（跳过 dict 中间态，直接构建 join-ready DF）──
+        if "price" in h.columns:
+            if "price" in self.articles.columns:
+                self._article_price_df = self.articles.select([
+                    pl.col("article_id").cast(pl.Int32),
+                    pl.col("price").cast(pl.Float32).alias("_item_price"),
+                ])
+            if self._article_price_df is None or self._article_price_df["_item_price"].null_count() > 0:
+                price_agg = h.lazy().group_by("article_id").agg(
+                    pl.col("price").mean().alias("_item_price")
+                ).collect(streaming=True)
+                self._article_price_df = price_agg.select([
+                    pl.col("article_id").cast(pl.Int32),
+                    pl.col("_item_price").cast(pl.Float32),
+                ])
+            user_price_agg = h.lazy().group_by("customer_id").agg(
+                pl.col("price").mean().alias("_user_avg_price")
+            ).collect(streaming=True)
+            self._user_price_df = user_price_agg.select([
+                pl.col("customer_id").cast(pl.Utf8),
+                pl.col("_user_avg_price").cast(pl.Float32),
+            ])
+            self._article_price_map = {}  # 保持向后兼容
+            self._user_avg_price_map = {}
+        else:
+            self._article_price_df = None
+            self._user_price_df = None
+            self._article_price_map = {}
+            self._user_avg_price_map = {}
+
+        # ── 用户偏好编码 ──
+        self._fav_df = self._build_fav_map(h.select(["customer_id", "article_id"]))
+
+        # ── 商品属性编码 ──
+        article_attr_cols = [
+            "product_type_name", "index_group_name", "colour_group_name",
+            "section_no", "department_no", "garment_group_no",
+            "product_group_name", "graphical_appearance_name",
+            "perceived_colour_master_name",
+        ]
+        self._type_code_map = {}
+        for col in article_attr_cols:
+            if col in self.articles.columns:
+                self._type_code_map[col] = {
+                    v: i for i, v in enumerate(self.articles[col].cast(pl.Utf8).unique().to_list())
+                }
+
+        # ── 用户画像编码 ──
+        self._cust_code_map = {}
+        if self.customers is not None:
+            cust_attr_cols = ["club_member_status", "fashion_news_frequency",
+                            "age_group", "postal_region_clean"]
+            for col in cust_attr_cols:
+                if col in self.customers.columns:
+                    vals = self.customers[col].cast(pl.Utf8).unique().to_list()
+                    self._cust_code_map[col] = {v: i for i, v in enumerate(vals)}
+
+        # ── 预建商品属性查找表 ──
+        fav_attr_cols = ["product_type_name", "index_group_name",
+                         "colour_group_name", "section_no"]
+        self._article_attr_map = {}
+        for col in fav_attr_cols:
+            if col in self.articles.columns:
+                self._article_attr_map[col] = dict(
+                    zip(self.articles["article_id"], self.articles[col].cast(pl.Utf8))
+                )
+
+        for text_col in ["keyword_density", "keyword_match_count", "desc_length"]:
+            if text_col in self.articles.columns:
+                self._article_attr_map[text_col] = dict(
+                    zip(self.articles["article_id"], self.articles[text_col])
+                )
+
+        # ── 预建商品属性编码 lookup ──
+        self._article_type_lookups = {}
+        for col in self._type_code_map:
+            self._article_type_lookups[col] = dict(
+                zip(self.articles["article_id"], self.articles[col].cast(pl.Utf8))
+            )
+
+        # ── 预建用户画像 lookup ──
+        self._cust_profile_lookups = {}
+        if self.customers is not None:
+            cust_id_str = self.customers["customer_id"].cast(pl.Utf8)
+            for col in ["age", "FN", "Active"]:
+                if col in self.customers.columns:
+                    vals = self.customers[col].fill_null(0) if col != "age" else self.customers[col]
+                    self._cust_profile_lookups[col] = dict(zip(cust_id_str, vals))
+            self._cust_age_median = (
+                self.customers["age"].median() if "age" in self.customers.columns else 30
+            )
+            for col in self._cust_code_map:
+                self._cust_profile_lookups[col] = dict(
+                    zip(cust_id_str, self.customers[col].cast(pl.Utf8))
+                )
+        else:
+            self._cust_age_median = 30
+
+        # ── 用户-品类交互历史 ──
+        self._user_cat_df = None
+        self._cat_cols = []
+        if self.articles is not None and "product_type_name" in self.articles.columns:
+            for c in ["product_type_name", "department_no", "index_group_name",
+                       "colour_group_name", "garment_group_no", "section_no",
+                       "graphical_appearance_name", "product_group_name"]:
+                if c in self.articles.columns:
+                    self._cat_cols.append(c)
+
+            if self._cat_cols:
+                art_cats = self.articles.select(
+                    ["article_id"] + [pl.col(c).cast(pl.Utf8).alias(c) for c in self._cat_cols]
+                )
+                h_with_cats = h.select(["customer_id", "article_id"]).join(
+                    art_cats, on="article_id", how="inner"
+                )
+                # 每个用户购买过的品类集合 (list 类型)
+                agg_exprs = [pl.col(c).unique().alias(f"_user_cats_{c}") for c in self._cat_cols]
+                # 每个品类的购买次数 (用于计算 affinity)
+                for c in self._cat_cols:
+                    agg_exprs.append(pl.col(c).value_counts().alias(f"_user_catcnt_{c}"))
+                self._user_cat_df = (
+                    h_with_cats.lazy().group_by("customer_id")
+                    .agg(agg_exprs)
+                    .collect(streaming=True)
+                    .with_columns(pl.col("customer_id").cast(pl.Utf8))
+                )
+
+                # 将 _cat_cols 中缺失的列补充到 _article_attr_map
+                for c in self._cat_cols:
+                    if c not in self._article_attr_map and c in self.articles.columns:
+                        self._article_attr_map[c] = dict(
+                            zip(self.articles["article_id"], self.articles[c].cast(pl.Utf8))
+                        )
+
+        # ── 预建 join-ready DataFrames（替代 map_elements）──
+        t1 = _time.time()
+        self._build_join_dfs()
+        logger.info(f"    _build_join_dfs: {_time.time()-t1:.1f}s")
+
+        # ── 立即释放大型 Python dict（DataFrame 版本已构建完毕，无需保留双份）──
+        self._user_item_last_date = None
+        self._article_price_map = None
+        self._user_avg_price_map = None
+        self._article_attr_map = None
+        self._article_type_lookups = None
+        self._cust_profile_lookups = None
+        # _type_code_map, _cust_code_map 保留（save_precomputed 仍需）
+
+        # ── 释放原始数据 ──
+        self.history = None
+        self.articles = None
+        self.customers = None
+
+        # ── 特征名列表（必须在释放大表前构建）──
+        self.feature_names_ = self._build_feature_names()
+        logger.info(f"    特征列: {len(self.feature_names_)} 个")
+
+        # ── 预合并用户特征宽表（build_pair_features 一次 join 替代 5 次）──
+        t1 = _time.time()
+        self._build_user_feat_df()
+
+        # ── 预合并商品特征宽表（build_pair_features 一次 join 替代 4 次）──
+        self._build_article_feat_df()
+
+        # ── Feature Store: 写入大表到磁盘，释放内存 ──
+        self._write_large_tables()
+        logger.info(f"    Feature Store 写入: {_time.time()-t1:.1f}s")
+        logger.info(f"  FeatureBuilder 预计算完成 ({_time.time()-t0:.1f}s)")
+
+    def _build_join_dfs(self):
+        """将 Python dict 转为 Polars DataFrame，供 build_pair_features 批量 join
+
+        若 DataFrame 已由 load_precomputed 直接加载则跳过 dict→DF 转换。
+        """
+        # 商品价格 — 已由 _precompute/load_precomputed 直接构建为 DataFrame
+        if self._article_price_df is None:
+            self._article_price_df = None  # no-op,保持 None
+
+        # 用户均价 — 已由 _precompute/load_precomputed 直接构建为 DataFrame
+        if self._user_price_df is None:
+            self._user_price_df = None  # no-op,保持 None
+
+        # 用户偏好 — 已由 _build_fav_map() 直接返回 DataFrame，无需二次转换
+
+        # 商品属性 (字符串 + 数值混合)
+        # 若已由 load_precomputed 直接加载为 DataFrame，跳过 dict→DF 转换
+        _FLOAT_ATTRS = {"keyword_density", "keyword_match_count", "desc_length"}
+        if self._article_attr_df is None and self._article_attr_map:
+            first_col = list(self._article_attr_map.keys())[0]
+            aids = sorted(self._article_attr_map[first_col].keys())
+            col_data = {"article_id": pl.Series("article_id", aids, dtype=pl.Int32)}
+            for col, val_map in self._article_attr_map.items():
+                if col in _FLOAT_ATTRS:
+                    col_data[col] = pl.Series(col, [float(val_map.get(aid, 0.0)) for aid in aids], dtype=pl.Float32)
+                else:
+                    col_data[col] = pl.Series(col, [str(val_map.get(aid, "")) for aid in aids], dtype=pl.Utf8)
+            self._article_attr_df = pl.DataFrame(col_data)
+        elif self._article_attr_df is None and not self._article_attr_map:
+            self._article_attr_df = None
+
+        # 商品属性编码
+        if self._article_type_lookups and self._type_code_map:
+            first_col = list(self._article_type_lookups.keys())[0]
+            aids = sorted(self._article_type_lookups[first_col].keys())
+            code_data = {"article_id": pl.Series("article_id", aids, dtype=pl.Int32)}
+            for col, code_map in self._type_code_map.items():
+                val_lookup = self._article_type_lookups.get(col, {})
+                code_data[f"{col}_code"] = pl.Series(
+                    f"{col}_code",
+                    [code_map.get(str(val_lookup.get(aid, "")), -1) for aid in aids],
+                    dtype=pl.Int16,
+                )
+            self._article_code_df = pl.DataFrame(code_data)
+        else:
+            self._article_code_df = None
+
+        # 用户画像
+        if self._cust_profile_lookups:
+            first_col = list(self._cust_profile_lookups.keys())[0]
+            cids = sorted(self._cust_profile_lookups[first_col].keys())
+            cp_data = {"customer_id": pl.Series("customer_id", [str(c) for c in cids], dtype=pl.Utf8)}
+            for col in ["age", "FN", "Active"]:
+                if col in self._cust_profile_lookups:
+                    val_map = self._cust_profile_lookups[col]
+                    dtype = pl.Float32 if col == "age" else pl.Int8
+                    default = self._cust_age_median if col == "age" else 0
+                    raw_vals = [val_map.get(str(cid), default) for cid in cids]
+                    # 缓存加载时值可能为字符串，需显式转换
+                    if col == "age":
+                        raw_vals = [float(v) for v in raw_vals]
+                    else:
+                        raw_vals = [int(v) for v in raw_vals]
+                    cp_data[f"user_{col}"] = pl.Series(
+                        f"user_{col}", raw_vals, dtype=dtype,
+                    )
+            for col, code_map in self._cust_code_map.items():
+                val_lookup = self._cust_profile_lookups.get(col, {})
+                cp_data[f"{col}_code"] = pl.Series(
+                    f"{col}_code",
+                    [code_map.get(str(val_lookup.get(str(cid), "")), -1) for cid in cids],
+                    dtype=pl.Int16,
+                )
+            self._cust_profile_df = pl.DataFrame(cp_data)
+        else:
+            self._cust_profile_df = None
+
+        # ── 复购数据 DF 已在 _precompute 中直接构建（跳过 dict 步骤）──
+
+    def _build_fav_map(self, history_minimal):
+        """用户最常购买的属性编码（单次 group_by mode 聚合，替代 4 次独立查询 + 3 次 join）"""
+        # 仅需 category 列用于 mode 聚合
+        src_names = ["product_type_name", "index_group_name", "colour_group_name", "section_no"]
+        art_subset = self.articles.select(["article_id"] + src_names)
+
+        h = history_minimal.join(art_subset, on="article_id", how="inner")
+
+        fav_df = (
+            h.lazy().group_by("customer_id")
+            .agg([
+                pl.col("product_type_name").mode().first().alias("product_type_name_fav"),
+                pl.col("index_group_name").mode().first().alias("index_group_name_fav"),
+                pl.col("colour_group_name").mode().first().alias("colour_group_fav"),
+                pl.col("section_no").mode().first().alias("section_no_fav"),
+            ])
+            .collect(streaming=True)
+        )
+
+        fav_df = fav_df.fill_null("")
+        fav_df = fav_df.with_columns(
+            pl.col("section_no_fav").cast(pl.Int32).fill_null(0)
+        )
+
+        return fav_df.with_columns(pl.col("customer_id").cast(pl.Utf8))
+
+    def _build_user_feat_df(self) -> None:
+        """预合并所有纯用户侧特征表为一张宽表。
+
+        合并: _user_stats + _user_price_df + _cust_profile_df
+              + _user_season_df + _user_season_div_df
+        预计算: user_recency_score, user_activity_density
+
+        build_pair_features 中将一次 join 替代 5 次独立 join。
+        """
+        import time as _time
+        t0 = _time.time()
+
+        # 基础: user_stats
+        df = self._user_stats.with_columns(
+            pl.col("customer_id").cast(pl.Utf8)
+        )
+
+        # join user_price
+        if self._user_price_df is not None:
+            df = df.join(self._user_price_df, on="customer_id", how="left")
+
+        # join cust_profile
+        if self._cust_profile_df is not None:
+            df = df.join(self._cust_profile_df, on="customer_id", how="left")
+
+        # join user_season
+        if self._user_season_df is not None:
+            df = df.join(self._user_season_df, on="customer_id", how="left")
+
+        # join user_season_div
+        if self._user_season_div_df is not None:
+            df = df.join(self._user_season_div_df, on="customer_id", how="left")
+
+        # 预计算用户侧派生特征（不依赖 item）
+        df = df.with_columns(
+            (1.0 / (pl.col("user_days_since_last").fill_null(365) + 1))
+              .alias("user_recency_score"),
+        )
+        if "user_sales_30d" in df.columns:
+            df = df.with_columns(
+                pl.when(pl.col("user_days_active").fill_null(0) > 0)
+                  .then(pl.col("user_sales_30d").fill_null(0)
+                        / (pl.col("user_days_active").fill_null(1) + 1))
+                  .otherwise(0.0)
+                  .alias("user_activity_density"),
+            )
+
+        # 填充 null
+        df = df.fill_null(0)
+
+        # 压缩 dtype
+        cast_exprs = []
+        for c in df.columns:
+            if c == "customer_id":
+                continue
+            if df[c].dtype == pl.Int64:
+                cast_exprs.append(pl.col(c).cast(pl.Int32))
+            elif df[c].dtype == pl.Float64:
+                cast_exprs.append(pl.col(c).cast(pl.Float32))
+        if cast_exprs:
+            df = df.with_columns(cast_exprs)
+
+        self._user_feat_df = df
+        logger.info(f"    _user_feat_df: {len(df):,} 行 × {df.shape[1]} 列 ({_time.time()-t0:.1f}s)")
+
+    def _build_article_feat_df(self) -> None:
+        """预合并所有商品侧特征表为一张宽表。
+
+        合并: _item_stats + _article_price_df + _article_attr_df + _article_code_df
+
+        build_pair_features 中将一次 join 替代 4 次独立 article-side join。
+        """
+        import time as _time
+        t0 = _time.time()
+
+        df = self._item_stats
+
+        if self._article_price_df is not None:
+            df = df.join(self._article_price_df, on="article_id", how="left")
+
+        if self._article_attr_df is not None:
+            df = df.join(self._article_attr_df, on="article_id", how="left")
+
+        if self._article_code_df is not None:
+            df = df.join(self._article_code_df, on="article_id", how="left")
+
+        df = df.fill_null(0)
+
+        if "keyword_density" in df.columns:
+            df = df.rename({"keyword_density": "item_keyword_density"})
+
+        cast_exprs = []
+        for c in df.columns:
+            if c == "article_id":
+                continue
+            if df[c].dtype == pl.Int64:
+                cast_exprs.append(pl.col(c).cast(pl.Int32))
+            elif df[c].dtype == pl.Float64:
+                cast_exprs.append(pl.col(c).cast(pl.Float32))
+        if cast_exprs:
+            df = df.with_columns(cast_exprs)
+
+        self._article_feat_df = df
+        logger.info(f"    _article_feat_df: {len(df):,} 行 × {df.shape[1]} 列 ({_time.time()-t0:.1f}s)")
+
+    def _build_feature_names(self):
+        """构建确定性特征名列表（排序保证跨运行一致）"""
+        names = sorted([c for c in self._item_stats.columns if c != "article_id"])
+        names += sorted([c for c in self._user_stats.columns if c != "customer_id"])
+        names += sorted([
+            "product_type_name_fav_code", "index_group_name_fav_code",
+            "colour_group_fav_code", "section_no_fav_code",
+        ])
+        names += sorted(["price_ratio_user_item", "price_diff_user_item"])
+        if self._type_code_map:
+            names += sorted([f"{c}_code" for c in self._type_code_map])
+
+        if self._article_attr_df is not None:
+            for c in ["keyword_density", "keyword_match_count", "desc_length"]:
+                if c in self._article_attr_df.columns:
+                    alias = "item_keyword_density" if c == "keyword_density" else c
+                    names += [alias]
+
+        if self._cust_profile_df is not None or "cust_profile" in self._fs_paths:
+            cust_cols = sorted(["user_age", "user_FN", "user_Active"])
+            if self._cust_code_map:
+                cust_cols += sorted([f"{col}_code" for col in self._cust_code_map])
+            names += cust_cols
+
+        names += sorted([
+            "item_is_new_arrival",
+            "item_popularity_ratio",
+            "user_item_affinity",
+            "user_recency_score",
+            "item_sales_trend",
+            "user_activity_density",
+            "price_tier_match",
+            "item_lifetime_ratio",
+            "user_item_share",
+        ])
+        names += sorted(["item_sales_temporal_decay", "price_log_deviation"])
+        names += sorted(self._recall_feature_names)
+        names += sorted(["is_repurchase", "days_since_last_purchase_norm"])
+        if self._cat_cols:
+            names += sorted([f"user_bought_{c}" for c in self._cat_cols])
+            names += sorted([f"user_{c}_count" for c in self._cat_cols])
+            names += sorted([f"user_{c}_share" for c in self._cat_cols])
+        if self._season_features.get("enabled"):
+            names += sorted([
+                "item_season_match", "user_season_match",
+                "user_season_diversity",
+            ])
+        # 过滤 SHAP 标记的无区分度特征
+        names = [n for n in names if n not in DROPPED_FEATURES]
+        return names
+
+    # ── Feature Store: 磁盘缓存 ─────────────────────────────
+
+    def _ensure_store_dir(self):
+        """确保 Feature Store 目录存在"""
+        if self._store_dir:
+            pathlib.Path(self._store_dir).mkdir(parents=True, exist_ok=True)
+
+    def _write_sorted_parquet(self, df, name, key_col):
+        """将 DataFrame 按 key 排序后写入 Parquet，返回路径"""
+        if df is None or self._store_dir is None:
+            return None
+        path = os.path.join(self._store_dir, f"{name}.parquet")
+        df_sorted = df.sort(key_col)
+        df_sorted.write_parquet(path)
+        self._fs_paths[name] = path
+        return path
+
+    def _load_for_batch(self, name, key_col, ids):
+        """从 Parquet 加载指定 ID 的行（谓词下推）
+
+        只读取匹配的 row group，不加载全表。
+        """
+        path = self._fs_paths.get(name)
+        if path is None or not ids:
+            return None
+        ids_list = list(ids) if not isinstance(ids, list) else ids
+        return (
+            pl.scan_parquet(path)
+            .filter(pl.col(key_col).is_in(ids_list))
+            .collect()
+        )
+
+    def _write_large_tables(self):
+        """将用户级大表写入 Parquet 并释放内存"""
+        self._ensure_store_dir()
+        if self._store_dir is None:
+            return
+
+        # 确定统一的 key 类型
+        # customer_id 在各表中是 Utf8，需保持一致
+
+        tables = [
+            ("user_stats", self._user_stats, "customer_id"),
+            ("user_feat", self._user_feat_df, "customer_id"),
+            ("user_price", self._user_price_df, "customer_id"),
+            ("fav", self._fav_df, "customer_id"),
+            ("cust_profile", self._cust_profile_df, "customer_id"),
+            ("user_item_dates", self._user_item_dates_df, "customer_id"),
+            ("user_season", self._user_season_df, "customer_id"),
+            ("user_season_div", self._user_season_div_df, "customer_id"),
+            ("user_cat", self._user_cat_df, "customer_id"),
+        ]
+
+        for name, df, key_col in tables:
+            if df is not None and len(df) > 0:
+                self._write_sorted_parquet(df, name, key_col)
+
+        # 释放内存中的大表
+        self._user_stats = None
+        self._user_feat_df = None
+        self._user_price_df = None
+        self._fav_df = None
+        self._cust_profile_df = None
+        self._user_item_dates_df = None
+        self._user_season_df = None
+        self._user_season_div_df = None
+        self._user_cat_df = None
+
+    # ── sklearn 接口 ──────────────────────────────────────
+
+    def fit(self, X=None, y=None):
+        return self
+
+    def transform(self, X):
+        return self.build_pair_features(X)
+
+    # ── 特征构建 ──────────────────────────────────────────
+
+    def _get_user_table(self, name, batch_user_ids):
+        """获取用户级表：优先从 Parquet 按需加载，否则用内存版本（均按 batch 过滤）"""
+        path = self._fs_paths.get(name)
+        if path is not None and batch_user_ids:
+            return self._load_for_batch(name, "customer_id", batch_user_ids)
+        # fallback: 内存版本 — 必须按 batch 过滤，否则每次 join 全量 137 万用户
+        attr_map = {
+            "user_stats": "_user_stats",
+            "user_feat": "_user_feat_df",
+            "user_price": "_user_price_df",
+            "fav": "_fav_df",
+            "cust_profile": "_cust_profile_df",
+            "user_item_dates": "_user_item_dates_df",
+            "user_season": "_user_season_df",
+            "user_season_div": "_user_season_div_df",
+            "user_cat": "_user_cat_df",
+        }
+        df = getattr(self, attr_map.get(name, ""), None)
+        if df is not None and batch_user_ids:
+            df = df.filter(pl.col("customer_id").is_in(batch_user_ids))
+        return df
+
+    def build_pair_features(self, pairs_df: pl.DataFrame, recall_meta: dict | None = None) -> pl.DataFrame:
+        """从 (customer_id, article_id) 对构建特征矩阵（纯 join，零 map_elements）
+
+        Parameters
+        ----------
+        pairs_df : DataFrame with customer_id, article_id columns
+        recall_meta : dict, optional
+            {user_id: {article_id: {"channel": str, "rank": int}}}
+        """
+        if isinstance(pairs_df, pl.DataFrame):
+            pairs = pairs_df.select([
+                pl.col("customer_id").cast(pl.Utf8),
+                pl.col("article_id").cast(pl.Int32),
+            ])
+        else:
+            import pandas as pd
+            if isinstance(pairs_df, pd.DataFrame):
+                pairs = pl.DataFrame({
+                    "customer_id": pairs_df["customer_id"].astype(str),
+                    "article_id": pairs_df["article_id"].astype("int64"),
+                })
+            else:
+                pairs = pl.DataFrame(pairs_df)
+
+        # ── 商品特征宽表 (一次 join 替代 item_stats + price + attr + code 共 4 次 join) ──
+        _has_article_feat = self._article_feat_df is not None
+        if _has_article_feat:
+            pairs = pairs.join(self._article_feat_df, on="article_id", how="left").fill_null(0)
+        else:
+            pairs = pairs.join(self._item_stats, on="article_id", how="left").fill_null(0)
+
+        # ── 用户特征宽表 (一次 join 替代 user_stats + price + profile + season 共 5 次 join) ──
+        batch_user_ids = pairs["customer_id"].unique().to_list()
+        user_feat_batch = self._get_user_table("user_feat", batch_user_ids)
+        _has_user_feat = user_feat_batch is not None
+        if _has_user_feat:
+            pairs = pairs.join(user_feat_batch, on="customer_id", how="left").fill_null(0)
+            # 去重列：user_feat join 可能引入与已有列重名的列（如 _user_avg_price）
+            dup_cols = [c for c in pairs.columns if c.endswith("_right")]
+            if dup_cols:
+                pairs = pairs.drop(dup_cols)
+        else:
+            # fallback: 单独 join user_stats
+            user_stats_batch = self._get_user_table("user_stats", batch_user_ids)
+            pairs = pairs.join(user_stats_batch, on="customer_id", how="left").fill_null(0)
+            del user_stats_batch
+
+        # ── 偏好匹配 (join fav_df + 用 pairs 已有的属性列做匹配，不依赖 _article_attr_df 缓存) ──
+        fav_df_batch = self._get_user_table("fav", batch_user_ids)
+        if fav_df_batch is not None:
+            pairs = pairs.join(fav_df_batch, on="customer_id", how="left")
+            fav_attr_map = {
+                "product_type_name_fav_code": ("product_type_name_fav", "product_type_name"),
+                "index_group_name_fav_code": ("index_group_name_fav", "index_group_name"),
+                "colour_group_fav_code": ("colour_group_fav", "colour_group_name"),
+                "section_no_fav_code": ("section_no_fav", "section_no"),
+            }
+            for feat_name, (fav_col, attr_col) in fav_attr_map.items():
+                if fav_col in pairs.columns and attr_col in pairs.columns:
+                    pairs = pairs.with_columns(
+                        ((pl.col(fav_col).cast(pl.Utf8) == pl.col(attr_col).cast(pl.Utf8))
+                         & (pl.col(fav_col).cast(pl.Utf8) != "")).cast(pl.Int32).alias(feat_name)
+                    )
+                else:
+                    pairs = pairs.with_columns(pl.lit(0).cast(pl.Int32).alias(feat_name))
+            # Drop fav columns if not needed as features
+            fav_cols_to_drop = [c for c in fav_df_batch.columns if c != "customer_id"]
+            pairs = pairs.drop([c for c in fav_cols_to_drop if c in pairs.columns])
+        else:
+            # fallback: fav data 不可用时补零列
+            pairs = pairs.with_columns([
+                pl.lit(0).cast(pl.Int32).alias("product_type_name_fav_code"),
+                pl.lit(0).cast(pl.Int32).alias("index_group_name_fav_code"),
+                pl.lit(0).cast(pl.Int32).alias("colour_group_fav_code"),
+                pl.lit(0).cast(pl.Int32).alias("section_no_fav_code"),
+            ])
+        del fav_df_batch
+
+        # ═══════════════════════════════════════════════════════════
+        # Lazy streaming pipeline: 将价格/cross/temporal/季节等简单 join+计算
+        # 合并为一个 lazy 查询图，Polars 自动优化执行计划，减少中间物化
+        # ═══════════════════════════════════════════════════════════
+        pairs_lazy = pairs.lazy()
+
+        # ── article_price join (skip if already in article_feat_df) ──
+        if not _has_article_feat:
+            if self._article_price_df is not None:
+                pairs_lazy = pairs_lazy.join(
+                    self._article_price_df.lazy(), on="article_id", how="left")
+            else:
+                pairs_lazy = pairs_lazy.with_columns(pl.lit(0.0).alias("_item_price"))
+
+        # ── user_price fallback join ──
+        if not _has_user_feat:
+            user_price_batch = self._get_user_table("user_price", batch_user_ids)
+            if user_price_batch is not None:
+                pairs_lazy = pairs_lazy.join(
+                    user_price_batch.lazy(), on="customer_id", how="left")
+            else:
+                pairs_lazy = pairs_lazy.with_columns(pl.lit(0.0).alias("_user_avg_price"))
+
+        # ── price ratio / diff ──
+        pairs_lazy = pairs_lazy.with_columns([
+            (pl.col("_item_price").fill_null(0) - pl.col("_user_avg_price").fill_null(0))
+              .alias("price_diff_user_item"),
+            pl.when(pl.col("_user_avg_price").fill_null(0) > 0)
+              .then(pl.col("_item_price").fill_null(0) / pl.col("_user_avg_price").fill_null(0))
+              .otherwise(0.0)
+              .alias("price_ratio_user_item"),
+        ]).drop(["_item_price", "_user_avg_price"])
+
+        # ── TF-IDF 文本特征 (skip if already in article_feat_df) ──
+        if not _has_article_feat:
+            _TEXT_FEATURES = ["keyword_density", "keyword_match_count", "desc_length"]
+            if self._article_attr_df is not None:
+                text_cols = [c for c in _TEXT_FEATURES if c in self._article_attr_df.columns]
+                if text_cols:
+                    pairs_lazy = pairs_lazy.join(
+                        self._article_attr_df.lazy().select(["article_id"] + text_cols),
+                        on="article_id", how="left"
+                    )
+                    for c in text_cols:
+                        alias = f"item_{c}" if c == "keyword_density" else c
+                        pairs_lazy = pairs_lazy.with_columns(
+                            pl.col(c).fill_null(0.0).alias(alias))
+                        if alias != c:
+                            pairs_lazy = pairs_lazy.drop(c)
+
+        # ── 商品属性编码 (skip if already in article_feat_df) ──
+        if not _has_article_feat and self._article_code_df is not None:
+            pairs_lazy = pairs_lazy.join(
+                self._article_code_df.lazy(), on="article_id", how="left")
+
+        # ── 用户画像 fallback ──
+        if not _has_user_feat:
+            cust_profile_batch = self._get_user_table("cust_profile", batch_user_ids)
+            if cust_profile_batch is not None:
+                pairs_lazy = pairs_lazy.join(
+                    cust_profile_batch.lazy(), on="customer_id", how="left")
+            del cust_profile_batch
+
+        # ── 交叉特征 (batch with_columns → fused by optimizer) ──
+        total_sales = max(self._global_stats.get("total_sales", 1), 1)
+        global_avg_price = max(self._global_stats.get("avg_item_price", 1), 1)
+
+        cross_exprs = [
+            (pl.col("item_sales_count") / total_sales).alias("item_popularity_ratio"),
+        ]
+
+        if "user_sales_7d" in pairs.columns and "item_sales_7d" in pairs.columns:
+            cross_exprs.append(
+                pl.when(pl.col("item_unique_customers") > 0)
+                  .then(pl.col("user_sales_7d") / (pl.col("item_sales_7d") + 1))
+                  .otherwise(0.0)
+                  .alias("user_item_affinity"))
+        else:
+            cross_exprs.append(pl.lit(0.0).alias("user_item_affinity"))
+
+        if not _has_user_feat:
+            cross_exprs.append(
+                (1.0 / (pl.col("user_days_since_last").fill_null(365) + 1))
+                  .alias("user_recency_score"))
+
+        if "item_sales_7d" in pairs.columns and "item_sales_30d" in pairs.columns:
+            cross_exprs.append(
+                pl.when(pl.col("item_sales_30d") > 0)
+                  .then(pl.col("item_sales_7d") / (pl.col("item_sales_30d") + 1))
+                  .otherwise(0.0)
+                  .alias("item_sales_trend"))
+
+        if not _has_user_feat:
+            cross_exprs.append(
+                pl.when(pl.col("user_days_active").fill_null(0) > 0)
+                  .then(
+                      (pl.col("user_sales_30d") if "user_sales_30d" in pairs.columns else pl.lit(0))
+                      / (pl.col("user_days_active").fill_null(1) + 1))
+                  .otherwise(0.0)
+                  .alias("user_activity_density"))
+
+        cross_exprs += [
+            (-(pl.col("price_ratio_user_item") - 1.0).abs() / global_avg_price)
+              .alias("price_tier_match"),
+            pl.when(pl.col("item_active_span") > 0)
+              .then(pl.col("item_days_since_last") / (pl.col("item_active_span") + 1))
+              .otherwise(1.0)
+              .alias("item_lifetime_ratio"),
+            pl.when(pl.col("item_unique_customers") > 0)
+              .then(pl.col("user_item_count") / (pl.col("item_unique_customers") + 1))
+              .otherwise(0.0)
+              .alias("user_item_share"),
+            pl.when(pl.col("item_days_since_first_sale").is_not_null() & (pl.col("item_days_since_first_sale") <= 30))
+              .then(1).otherwise(0).cast(pl.Int8)
+              .alias("item_is_new_arrival"),
+        ]
+
+        # ── 时序衰减热度 ──
+        decay_parts = []
+        for d, w in [(7, 1.0), (14, 0.7), (30, 0.4), (60, 0.2), (90, 0.1)]:
+            col = f"item_sales_{d}d"
+            if col in pairs.columns:
+                decay_parts.append(pl.col(col).fill_null(0) * w)
+        if decay_parts:
+            cross_exprs.append(
+                (sum(decay_parts) / max(1, len(decay_parts)))
+                  .alias("item_sales_temporal_decay"))
+
+        # ── 价格敏感度 ──
+        if self._article_price_df is not None:
+            cross_exprs.append(
+                pl.when(pl.col("price_ratio_user_item").fill_null(0) > 0)
+                  .then(pl.col("price_ratio_user_item").fill_null(0).log10().abs())
+                  .otherwise(0.0)
+                  .alias("price_log_deviation"))
+
+        pairs_lazy = pairs_lazy.with_columns(cross_exprs)
+
+        # ── 季节特征 ──
+        if self._season_features.get("enabled"):
+            pairs_lazy = pairs_lazy.join(
+                self._item_season_df.lazy(), on="article_id", how="left")
+            if not _has_user_feat:
+                user_season_batch = self._get_user_table("user_season", batch_user_ids)
+                user_season_div_batch = self._get_user_table("user_season_div", batch_user_ids)
+                if user_season_batch is not None:
+                    pairs_lazy = pairs_lazy.join(
+                        user_season_batch.lazy(), on="customer_id", how="left")
+                if user_season_div_batch is not None:
+                    pairs_lazy = pairs_lazy.join(
+                        user_season_div_batch.lazy(), on="customer_id", how="left")
+                del user_season_batch, user_season_div_batch
+            pairs_lazy = pairs_lazy.with_columns([
+                (pl.col("item_top_season") == pl.lit(self._current_season))
+                  .cast(pl.Int32).alias("item_season_match"),
+                (pl.col("user_fav_season") == pl.lit(self._current_season))
+                  .cast(pl.Int32).alias("user_season_match"),
+                pl.col("user_season_diversity").fill_null(1).alias("user_season_diversity"),
+            ]).drop(["item_top_season", "user_fav_season"])
+
+        # ── 物化: 单次 collect 替代 ~15 次中间操作（禁止 streaming: Polars 1.41 哈希 join 非确定性）──
+        pairs = pairs_lazy.collect()
+
+        # ── 用户-品类交互特征 ──
+        user_cat_batch = self._get_user_table("user_cat", batch_user_ids)
+        if user_cat_batch is not None and self._cat_cols:
+            pairs = pairs.join(user_cat_batch, on="customer_id", how="left")
+            if self._article_attr_df is not None:
+                art_cat_subset = self._article_attr_df.select(
+                    ["article_id"] + [c for c in self._cat_cols if c in self._article_attr_df.columns]
+                )
+                pairs = pairs.join(art_cat_subset, on="article_id", how="left")
+                for cat in self._cat_cols:
+                    list_col = f"_user_cats_{cat}"
+                    cnt_col = f"_user_catcnt_{cat}"
+                    if list_col in pairs.columns and cat in pairs.columns:
+                        pairs = pairs.with_columns(
+                            pl.col(list_col).list.contains(pl.col(cat))
+                              .cast(pl.Int32).fill_null(0)
+                              .alias(f"user_bought_{cat}")
+                        )
+                    # 品类购买次数: explode value_counts → join on (customer_id, cat_val)
+                    if cnt_col in pairs.columns and cat in pairs.columns:
+                        # explode struct list to flat table: customer_id | __cv | __cnt
+                        exploded = (
+                            pairs.select(["customer_id", cnt_col])
+                            .explode(cnt_col)
+                            .with_columns([
+                                pl.col(cnt_col).struct.field(cat).cast(pl.Utf8).alias("__cv"),
+                                pl.col(cnt_col).struct.field("count").alias("__cnt"),
+                            ])
+                            .drop(cnt_col)
+                            .unique(subset=["customer_id", "__cv"])
+                        )
+                        cat_key = pl.col(cat).cast(pl.Utf8).alias("__cv")
+                        pairs = pairs.with_columns(cat_key).join(
+                            exploded, on=["customer_id", "__cv"], how="left"
+                        )
+                        pairs = pairs.with_columns([
+                            pl.col("__cnt").fill_null(0).cast(pl.Int32)
+                              .alias(f"user_{cat}_count"),
+                            (pl.col("__cnt").fill_null(0).cast(pl.Float32)
+                             / pl.col("user_item_count").fill_null(1).cast(pl.Float32))
+                              .alias(f"user_{cat}_share"),
+                        ])
+                        # 清理: 移除 __cv, __cnt 及 join 可能产生的 _right 后缀列
+                        drop_now = ["__cv", "__cnt"]
+                        for c in pairs.columns:
+                            if c.endswith("_right"):
+                                drop_now.append(c)
+                        pairs = pairs.drop([c for c in drop_now if c in pairs.columns])
+                        del exploded
+                # 清理临时列
+                drop_cols = [c for c in self._cat_cols if c in pairs.columns]
+                drop_cols += [f"_user_cats_{c}" for c in self._cat_cols if f"_user_cats_{c}" in pairs.columns]
+                drop_cols += [f"_user_catcnt_{c}" for c in self._cat_cols if f"_user_catcnt_{c}" in pairs.columns]
+                pairs = pairs.drop([c for c in drop_cols if c in pairs.columns])
+        del user_cat_batch
+
+        # ── 召回通道来源特征 ──
+        from .experiment import ChannelRegistry
+        CHANNELS = ChannelRegistry().enabled_names()
+        if recall_meta is not None and len(recall_meta) > 0:
+            # 扁平化 recall_meta dict → DataFrame，一次 join 替代多次 iter_rows
+            # 仅处理当前 batch 中的用户，避免跨 chunk 累积的 meta 导致 O(n²) 膨胀
+            batch_uids = set(pairs["customer_id"].to_list())
+            meta_rows = []
+            for uid, items in recall_meta.items():
+                uid_str = str(uid)
+                if uid_str not in batch_uids:
+                    continue
+                for aid, info in items.items():
+                    meta_rows.append((uid_str, int(aid), info.get("channel", ""), info.get("rank", 1)))
+            meta_df = pl.DataFrame(meta_rows, schema={
+                "customer_id": pl.Utf8, "article_id": pl.Int32,
+                "_ch": pl.Utf8, "_rk": pl.Int32,
+            }, orient="row")
+
+            pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
+            for ch in CHANNELS:
+                pairs = pairs.with_columns(
+                    pl.col("_ch").fill_null("").eq(pl.lit(ch)).cast(pl.Int8).alias(f"recall_channel_{ch}")
+                )
+            # Per-channel normalized rank: rank/max_rank for items from that channel, else 0
+            for ch in CHANNELS:
+                ch_mask = meta_df["_ch"] == ch
+                ch_max = max(meta_df.filter(ch_mask)["_rk"].max(), 1) if ch_mask.any() else 1
+                pairs = pairs.with_columns(
+                    pl.when(pl.col("_ch") == ch)
+                      .then(pl.col("_rk").cast(pl.Float32) / ch_max)
+                      .otherwise(0.0)
+                      .alias(f"recall_rank_{ch}")
+                )
+            pairs = pairs.drop(["_ch", "_rk"])
+        else:
+            for ch in CHANNELS:
+                pairs = pairs.with_columns(pl.lit(0).cast(pl.Int8).alias(f"recall_channel_{ch}"))
+            for ch in CHANNELS:
+                pairs = pairs.with_columns(pl.lit(0.0).cast(pl.Float32).alias(f"recall_rank_{ch}"))
+
+        # ── 复购特征 (Feature Store 按需加载) ──
+        ref_date = self._ref_date
+        user_item_dates_batch = self._get_user_table("user_item_dates", batch_user_ids)
+        if user_item_dates_batch is not None and ref_date is not None:
+            pairs = pairs.join(
+                user_item_dates_batch, on=["customer_id", "article_id"], how="left"
+            )
+            pairs = pairs.with_columns(
+                pl.col("_rp_last_date").is_not_null().cast(pl.Int8).alias("is_repurchase"),
+            )
+            if isinstance(ref_date, str):
+                from datetime import date as dt_date
+                ref_dt = dt_date.fromisoformat(ref_date)
+            else:
+                ref_dt = ref_date
+            pairs = pairs.with_columns(
+                pl.when(pl.col("_rp_last_date").is_not_null())
+                  .then(1.0 / ((ref_dt - pl.col("_rp_last_date")).dt.total_days() + 1))
+                  .otherwise(0.0)
+                  .alias("days_since_last_purchase_norm")
+            )
+            if "_rp_last_date" in pairs.columns:
+                pairs = pairs.drop("_rp_last_date")
+        else:
+            pairs = pairs.with_columns([
+                pl.lit(0).cast(pl.Int8).alias("is_repurchase"),
+                pl.lit(0.0).alias("days_since_last_purchase_norm"),
+            ])
+        del user_item_dates_batch
+
+        # ── 只返回特征列 ──
+        feat_cols = self.feature_names_
+        result = pairs.select(feat_cols)
+        return result
+
+    def save_precomputed(self, store_dir: str) -> None:
+        """保存预计算统计量到磁盘"""
+        import time as _time
+        t0 = _time.time()
+        pathlib.Path(store_dir).mkdir(parents=True, exist_ok=True)
+        n_written = 0
+        total_bytes = 0
+
+        def _write(df, name, rename_map=None):
+            nonlocal n_written, total_bytes
+            if df is None:
+                return
+            if rename_map:
+                df = df.rename(rename_map)
+            path = os.path.join(store_dir, name)
+            df.write_parquet(path)
+            n_written += 1
+            sz = os.path.getsize(path)
+            total_bytes += sz
+            logger.info(f"    [{n_written}] {name}: {len(df):,} 行 | {sz/1024/1024:.1f} MB")
+
+        _write(self._item_stats, "item_stats.parquet")
+        _write(self._user_stats, "user_stats.parquet")
+        _write(self._user_feat_df, "user_feat.parquet")
+        _write(self._article_feat_df, "article_feat.parquet")
+        _write(self._fav_df, "fav_map.parquet")
+        _write(self._article_price_df, "article_price.parquet")
+        _write(self._user_price_df, "user_price.parquet")
+
+        if self._article_attr_map:
+            first_col = list(self._article_attr_map.keys())[0]
+            aids = sorted(self._article_attr_map[first_col].keys())
+            col_data = {"article_id": aids}
+            for col, val_map in self._article_attr_map.items():
+                if col == "keyword_density":
+                    col_data[col] = [float(val_map.get(aid, 0.0)) for aid in aids]
+                else:
+                    col_data[col] = [str(val_map.get(aid, "")) for aid in aids]
+            _write(pl.DataFrame(col_data), "article_attrs.parquet")
+
+        # 保存大型 lookup dicts 为 parquet（避免 pickle 膨胀）
+        at_lookups = getattr(self, "_article_type_lookups", {})
+        if at_lookups:
+            first_col = list(at_lookups.keys())[0]
+            aids = sorted(at_lookups[first_col].keys())
+            at_df = pl.DataFrame({"article_id": aids})
+            for col, val_map in at_lookups.items():
+                at_df = at_df.with_columns(
+                    pl.Series(col, [str(val_map.get(aid, "")) for aid in aids])
+                )
+            _write(at_df, "article_type_lookups.parquet")
+
+        cp_lookups = getattr(self, "_cust_profile_lookups", {})
+        if cp_lookups:
+            first_col = list(cp_lookups.keys())[0]
+            cids = sorted(cp_lookups[first_col].keys())
+            cp_df = pl.DataFrame({"customer_id": cids})
+            for col, val_map in cp_lookups.items():
+                cp_df = cp_df.with_columns(
+                    pl.Series(col, [str(val_map.get(cid, "")) for cid in cids])
+                )
+            _write(cp_df, "cust_profile_lookups.parquet")
+
+        # 季节 DataFrames
+        _write(self._item_season_df, "item_season.parquet")
+        _write(self._user_season_df, "user_season.parquet")
+        _write(self._user_season_div_df, "user_season_div.parquet")
+        _write(self._user_cat_df, "user_cat.parquet")
+
+        misc = {
+            "type_code_map": self._type_code_map,
+            "cust_code_map": self._cust_code_map,
+            "global_stats": self._global_stats,
+            "feature_names": self.feature_names_,
+            "ref_date": str(self._ref_date) if self._ref_date else None,
+            "cust_age_median": getattr(self, "_cust_age_median", 30),
+            "season_features": self._season_features,
+            "current_season": self._current_season,
+            "cat_cols": self._cat_cols,
+        }
+        misc_path = os.path.join(store_dir, "misc.json")
+        with open(misc_path, "w", encoding="utf-8") as f:
+            json.dump(misc, f, ensure_ascii=False, indent=2)
+
+        # 同时清理旧版 pickle 文件（迁移完成后可删除旧文件）
+        old_pkl = os.path.join(store_dir, "misc.pkl")
+        if os.path.exists(old_pkl):
+            os.remove(old_pkl)
+
+        logger.info(f"  特征存储已保存到 {store_dir} ({n_written} 文件, {total_bytes/1024/1024:.1f} MB, {_time.time()-t0:.1f}s)")
+
+    def load_precomputed(self, store_dir: str) -> None:
+        """从磁盘加载预计算统计量"""
+        import time as _time
+        t0 = _time.time()
+        logger.info(f"  FeatureBuilder: 从 {store_dir} 加载预计算...")
+        item_path = os.path.join(store_dir, "item_stats.parquet")
+        user_path = os.path.join(store_dir, "user_stats.parquet")
+        fav_path = os.path.join(store_dir, "fav_map.parquet")
+        aprice_path = os.path.join(store_dir, "article_price.parquet")
+        uprice_path = os.path.join(store_dir, "user_price.parquet")
+        attr_path = os.path.join(store_dir, "article_attrs.parquet")
+        misc_json = os.path.join(store_dir, "misc.json")
+        misc_pkl = os.path.join(store_dir, "misc.pkl")
+
+        if not os.path.exists(misc_json) and not os.path.exists(misc_pkl):
+            raise FileNotFoundError(f"预计算文件缺失: {misc_json} or {misc_pkl}")
+
+        if os.path.exists(misc_json):
+            with open(misc_json, "r", encoding="utf-8") as f:
+                misc = json.load(f)
+        else:
+            with open(misc_pkl, "rb") as f:
+                misc = pickle.load(f)
+
+        t1 = _time.time()
+        self._item_stats = pl.read_parquet(item_path) if os.path.exists(item_path) else None
+        self._user_stats = pl.read_parquet(user_path) if os.path.exists(user_path) else None
+        logger.info(f"    item/user stats: {_time.time()-t1:.1f}s")
+
+        if os.path.exists(fav_path):
+            self._fav_df = pl.read_parquet(fav_path)
+        else:
+            self._fav_df = None
+
+        if os.path.exists(aprice_path):
+            ap = pl.read_parquet(aprice_path)
+            price_col = "_item_price" if "_item_price" in ap.columns else "price"
+            self._article_price_df = ap.select([
+                pl.col("article_id").cast(pl.Int32),
+                pl.col(price_col).alias("_item_price").cast(pl.Float32),
+            ])
+            self._article_price_map = {}
+        else:
+            self._article_price_df = None
+            self._article_price_map = {}
+
+        if os.path.exists(uprice_path):
+            up = pl.read_parquet(uprice_path)
+            price_col = "_user_avg_price" if "_user_avg_price" in up.columns else "avg_price"
+            self._user_price_df = up.select([
+                pl.col("customer_id").cast(pl.Utf8),
+                pl.col(price_col).alias("_user_avg_price").cast(pl.Float32),
+            ])
+            self._user_avg_price_map = {}
+        else:
+            self._user_price_df = None
+            self._user_avg_price_map = {}
+
+        if os.path.exists(attr_path):
+            self._article_attr_df = pl.read_parquet(attr_path).with_columns(
+                pl.col("article_id").cast(pl.Int32)
+            )
+            self._article_attr_map = {}
+        else:
+            self._article_attr_df = None
+            self._article_attr_map = {}
+
+        self._type_code_map = misc.get("type_code_map", {})
+        self._cust_code_map = misc.get("cust_code_map", {})
+        self._global_stats = misc.get("global_stats", {})
+        self.feature_names_ = self._build_feature_names()  # 始终重建，避免缓存中过期列名
+        self._cust_age_median = misc.get("cust_age_median", 30)
+        self._season_features = misc.get("season_features", {"enabled": False})
+        self._current_season = misc.get("current_season", None)
+        self._cat_cols = misc.get("cat_cols", [])
+
+        # 加载用户特征宽表
+        user_feat_path = os.path.join(store_dir, "user_feat.parquet")
+        if os.path.exists(user_feat_path):
+            self._user_feat_df = pl.read_parquet(user_feat_path)
+        else:
+            self._user_feat_df = None
+
+        # 加载商品特征宽表
+        article_feat_path = os.path.join(store_dir, "article_feat.parquet")
+        if os.path.exists(article_feat_path):
+            self._article_feat_df = pl.read_parquet(article_feat_path)
+        else:
+            self._article_feat_df = None
+
+        # 加载季节 + 交互 DataFrames
+        user_cat_path = os.path.join(store_dir, "user_cat.parquet")
+        self._user_cat_df = pl.read_parquet(user_cat_path) if os.path.exists(user_cat_path) else None
+        iseason_path = os.path.join(store_dir, "item_season.parquet")
+        useason_path = os.path.join(store_dir, "user_season.parquet")
+        useason_div_path = os.path.join(store_dir, "user_season_div.parquet")
+        self._item_season_df = pl.read_parquet(iseason_path) if os.path.exists(iseason_path) else None
+        self._user_season_df = pl.read_parquet(useason_path) if os.path.exists(useason_path) else None
+        self._user_season_div_df = pl.read_parquet(useason_div_path) if os.path.exists(useason_div_path) else None
+
+        # 从 parquet 加载大型 lookup dicts
+        at_lookups_path = os.path.join(store_dir, "article_type_lookups.parquet")
+        self._article_type_lookups = {}
+        if os.path.exists(at_lookups_path):
+            at_df = pl.read_parquet(at_lookups_path)
+            for col in at_df.columns:
+                if col != "article_id":
+                    self._article_type_lookups[col] = dict(
+                        zip(at_df["article_id"].to_list(), at_df[col].to_list())
+                    )
+
+        cp_lookups_path = os.path.join(store_dir, "cust_profile_lookups.parquet")
+        self._cust_profile_lookups = {}
+        if os.path.exists(cp_lookups_path):
+            cp_df = pl.read_parquet(cp_lookups_path)
+            for col in cp_df.columns:
+                if col != "customer_id":
+                    self._cust_profile_lookups[col] = dict(
+                        zip(cp_df["customer_id"].to_list(), cp_df[col].to_list())
+                    )
+        ref = misc.get("ref_date")
+        self._ref_date = ref  # Keep as string for reference
+
+        self.history = None
+        t1 = _time.time()
+        self._build_join_dfs()  # 重建 join-ready DataFrames
+        logger.info(f"    _build_join_dfs: {_time.time()-t1:.1f}s")
+        logger.info(f"  特征存储加载完成 ({_time.time()-t0:.1f}s)")
+        return self
+
+    def get_feature_names(self):
+        return self.feature_names_

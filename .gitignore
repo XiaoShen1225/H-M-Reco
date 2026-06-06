@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Data files (large, not version-controlled)
+*.csv
+*.zip
+
+# Output
+output/
+!output/experiments_archive/
+!output/lgb_model.txt
+!output/lgb_model_meta.json
+!output/lgb_model.onnx
+!output/recall_config_history.md
+!output/tune_recall_best.json
+
+# Claude
+.claude/
+
+# IDE
+.vscode/
+.idea/
