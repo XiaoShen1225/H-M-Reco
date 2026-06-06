@@ -70,6 +70,7 @@ if CPU_NUM_THREADS:
 
 # ── SHAP 分析标记的伪特征（时间切分验证，|SHAP| < 0.0005）──
 # 仅丢弃真正无区分度的特征，后续用时间切分验证集重新审计
+# 注意：消融实验证实低 SHAP 特征仍有正则化作用，不可随意删除
 DROPPED_FEATURES = {
     # SHAP 伪特征 (有值但 |SHAP|≈0, 模型未学到任何信号)
     "user_sales_14d", "club_member_status_code",

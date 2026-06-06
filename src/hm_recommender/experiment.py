@@ -137,6 +137,13 @@ class ChannelRegistry:
             "kwargs": {"user_index": None},
             "budget": 300, "weight": 5, "enabled": False,
         },
+        "visual": {
+            "module": "hm_recommender.recall.visual",
+            "class": "VisualRecall",
+            "args": ["articles", "history"],
+            "kwargs": {"user_index": None},
+            "budget": 300, "weight": 6, "enabled": False,
+        },
     }
 
     # ── 查询接口 ──
@@ -208,6 +215,7 @@ class ChannelRegistry:
         from .recall.two_tower import TwoTowerRecall
         from .recall.content import ContentBasedRecall
         from .recall.geo import GeoBasedRecall
+        from .recall.visual import VisualRecall
 
         _CLASS_MAP = {
             "CandidateGenerator": CandidateGenerator,
@@ -224,6 +232,7 @@ class ChannelRegistry:
             "TwoTowerRecall": TwoTowerRecall,
             "ContentBasedRecall": ContentBasedRecall,
             "GeoBasedRecall": GeoBasedRecall,
+            "VisualRecall": VisualRecall,
         }
 
         _ARG_MAP = {

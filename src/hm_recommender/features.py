@@ -218,6 +218,61 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._item_stats = item_stats
         logger.info(f"    item_stats: {len(item_stats):,} 行 ({_time.time()-t0:.1f}s)")
 
+        # ── 新品特征 ──
+        t_new = _time.time()
+        item_days_since_first = (
+            h.lazy().group_by("article_id")
+            .agg(
+                ((max_date - pl.col("t_dat").min()).dt.total_days())
+                .cast(pl.Int32).alias("item_days_since_first_sale")
+            )
+            .collect(streaming=True)
+        )
+        self._item_stats = self._item_stats.join(item_days_since_first, on="article_id", how="left")
+        self._item_stats = self._item_stats.with_columns(
+            pl.col("item_days_since_first_sale").fill_null(999).cast(pl.Int32),
+        )
+        self._item_stats = self._item_stats.with_columns(
+            (pl.col("item_days_since_first_sale") <= 90).cast(pl.Int8).alias("item_is_new_arrival"),
+        )
+
+        # ── 类目内价格归一化 ──
+        if "price" in self.articles.columns and "product_type_name" in self.articles.columns:
+            price_type_stats = (
+                self.articles.lazy()
+                .group_by("product_type_name")
+                .agg([
+                    pl.col("price").mean().alias("_type_price_mean"),
+                    pl.col("price").std().alias("_type_price_std"),
+                ])
+                .collect()
+            )
+            ap_with_type = (
+                self.articles.lazy()
+                .select([
+                    pl.col("article_id").cast(pl.Int32),
+                    pl.col("product_type_name").cast(pl.Utf8),
+                    pl.col("price").cast(pl.Float32),
+                ])
+                .join(price_type_stats.lazy(), on="product_type_name", how="left")
+                .with_columns([
+                    ((pl.col("price") - pl.col("_type_price_mean"))
+                     / pl.col("_type_price_std").fill_null(1.0))
+                    .fill_null(0.0).alias("price_zscore_in_type"),
+                    ((pl.col("price").rank("ordinal") + 1).cast(pl.Float32)
+                     / pl.col("price").count().cast(pl.Float32))
+                    .over("product_type_name").alias("price_percentile_in_type"),
+                ])
+                .select(["article_id", "price_zscore_in_type", "price_percentile_in_type"])
+                .collect()
+            )
+            self._item_stats = self._item_stats.join(ap_with_type, on="article_id", how="left")
+            self._item_stats = self._item_stats.with_columns([
+                pl.col("price_zscore_in_type").fill_null(0.0),
+                pl.col("price_percentile_in_type").fill_null(0.5),
+            ])
+        logger.info(f"    新品+价格类目特征 ({_time.time()-t_new:.1f}s)")
+
         # ── 全局统计 ──
         self._global_stats = {
             "total_sales": len(h),
@@ -337,6 +392,61 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             if c != "customer_id" and self._user_stats[c].dtype == pl.Float64
         )
         logger.info(f"    user_stats: {len(user_stats):,} 行 ({_time.time()-t1:.1f}s)")
+
+        # ── 用户侧新特征 ──
+        t_new = _time.time()
+        u_days_first = (
+            h.lazy().group_by("customer_id")
+            .agg(
+                ((max_date - pl.col("t_dat").min()).dt.total_days())
+                .cast(pl.Int32).alias("user_days_since_first")
+            )
+            .collect(streaming=True)
+        )
+        self._user_stats = self._user_stats.join(u_days_first, on="customer_id", how="left")
+
+        # basket size: avg items per transaction day
+        u_basket = (
+            h.lazy().group_by(["customer_id", "t_dat"])
+            .len()
+            .group_by("customer_id")
+            .agg(pl.col("len").mean().alias("user_basket_size_avg"))
+            .collect(streaming=True)
+        )
+        self._user_stats = self._user_stats.join(u_basket, on="customer_id", how="left")
+
+        # purchase frequency trend: recent 30d vs previous 30d
+        cutoff_30 = max_date - timedelta(days=30)
+        cutoff_60 = max_date - timedelta(days=60)
+        recent_30 = (
+            h.lazy().filter(pl.col("t_dat") >= cutoff_30)
+            .group_by("customer_id")
+            .agg(pl.len().alias("_recent_30d"))
+            .collect(streaming=True)
+        )
+        older_30 = (
+            h.lazy().filter((pl.col("t_dat") >= cutoff_60) & (pl.col("t_dat") < cutoff_30))
+            .group_by("customer_id")
+            .agg(pl.len().alias("_older_30_60d"))
+            .collect(streaming=True)
+        )
+        freq_trend = (
+            recent_30.join(older_30, on="customer_id", how="outer").fill_null(0)
+            .with_columns(
+                (pl.col("_recent_30d").cast(pl.Float32)
+                 / pl.col("_older_30_60d").cast(pl.Float32).replace({0.0: 1.0}))
+                .fill_null(1.0).alias("user_purchase_freq_trend")
+            )
+            .select(["customer_id", "user_purchase_freq_trend"])
+        )
+        self._user_stats = self._user_stats.join(freq_trend, on="customer_id", how="left")
+
+        self._user_stats = self._user_stats.with_columns([
+            pl.col("user_days_since_first").fill_null(999).cast(pl.Int32),
+            pl.col("user_basket_size_avg").fill_null(0.0).cast(pl.Float32),
+            pl.col("user_purchase_freq_trend").fill_null(1.0).cast(pl.Float32),
+        ])
+        logger.info(f"    用户侧新特征 ({_time.time()-t_new:.1f}s)")
 
         # ── 复购数据: 直接构建 DataFrame，跳过中间 dict（节省 5-8 GB）──
         repurchase_agg = (
@@ -484,6 +594,48 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                         self._article_attr_map[c] = dict(
                             zip(self.articles["article_id"], self.articles[c].cast(pl.Utf8))
                         )
+
+                # user_category_entropy: 品类购买多样性
+                t_ent = _time.time()
+                if "product_type_name" in self._cat_cols:
+                    art_type = self.articles.select([
+                        pl.col("article_id").cast(pl.Int32),
+                        pl.col("product_type_name").cast(pl.Utf8),
+                    ])
+                    h_type = h.select(["customer_id", "article_id"]).join(
+                        art_type, on="article_id", how="inner")
+                    cat_counts_df = (
+                        h_type.lazy()
+                        .group_by(["customer_id", "product_type_name"])
+                        .len()
+                        .collect(streaming=True)
+                    )
+                    user_total = (
+                        cat_counts_df.lazy()
+                        .group_by("customer_id")
+                        .agg(pl.col("len").sum().alias("_total"))
+                    )
+                    cat_entropy = (
+                        cat_counts_df.lazy()
+                        .join(user_total, on="customer_id")
+                        .with_columns((pl.col("len").cast(pl.Float32)
+                                       / pl.col("_total").cast(pl.Float32)).alias("_p"))
+                        .with_columns((-pl.col("_p") * pl.col("_p").log()).alias("_ent_term"))
+                        .group_by("customer_id")
+                        .agg(pl.col("_ent_term").sum().alias("user_category_entropy"))
+                        .collect(streaming=True)
+                    )
+                    self._user_stats = self._user_stats.join(
+                        cat_entropy.select([
+                            pl.col("customer_id").cast(pl.Utf8),
+                            pl.col("user_category_entropy").cast(pl.Float32),
+                        ]),
+                        on="customer_id", how="left",
+                    )
+                    self._user_stats = self._user_stats.with_columns(
+                        pl.col("user_category_entropy").fill_null(0.0).cast(pl.Float32),
+                    )
+                logger.info(f"    user_category_entropy ({_time.time()-t_ent:.1f}s)")
 
         # ── 预建 join-ready DataFrames（替代 map_elements）──
         t1 = _time.time()

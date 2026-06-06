@@ -237,13 +237,19 @@ Step 10: 验证 MAP@12
 | cooccurrence | 6.69% | Y | Item-Jaccard 共现 |
 | item2vec | 6.08% | Y | Word2Vec 序列嵌入 |
 
-### 5.2 已弃用通道 (`enabled: False`)
+### 5.2 待评估通道 (`enabled: False`，等待 R@300 验证)
+
+| 通道 | 技术 | 状态 |
+|------|------|------|
+| visual | ResNet50 (2048-dim) + FAISS IndexFlatIP，覆盖 105,100 商品 (99.6%) | 已实现，等待缓存构建 + 评估 |
+
+### 5.3 已弃用通道 (`enabled: False`)
 
 | 通道 | 弃用原因 |
 |------|----------|
 | ALS, Two-Tower, Content, SVD, item_attribute, global_hot, Geo | R@300 过低或无效 |
 
-### 5.3 添加/移除通道流程
+### 5.4 添加/移除通道流程
 
 1. 修改 `experiment.py` `_CHANNEL_DEFS`（enabled, budget, weight）
 2. 修改 `src/hm_recommender/recall/__init__.py`

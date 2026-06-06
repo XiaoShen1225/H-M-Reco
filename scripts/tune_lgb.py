@@ -78,7 +78,7 @@ def prepare_data(sample_frac, full):
 
     print("构造训练样本 ...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build()
+    samples = sample_builder.build(chunk_users=15000)
     train_df, valid_df = _simple_holdout_split(samples, valid)
     del samples
     gc.collect()

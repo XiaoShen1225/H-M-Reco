@@ -15,6 +15,7 @@ from .als import ALSRecall
 from .two_tower import TwoTowerRecall
 from .content import ContentBasedRecall
 from .geo import GeoBasedRecall
+from .visual import VisualRecall
 from .fusion import MultiRecallFusion, CachedChannel, get_popular_items
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "TwoTowerRecall",
     "ContentBasedRecall",
     "GeoBasedRecall",
+    "VisualRecall",
     "MultiRecallFusion",
     "CachedChannel",
     "get_popular_items",
