@@ -56,22 +56,26 @@ def load():
 
 
 def sample_validation(args):
-    """多次采样验证"""
+    """从全量用户多次采样，在验证期买家子集上算 MAP@12"""
     gt, gt_users, feat_builder, fusion, ranker = load()
-    print(f"Validation buyers: {len(gt_users):,}")
-    print(f"Seeds: {args.rounds}, Sample size: {args.n_users:,}/seed\n")
+    all_cids = feat_builder.customers["customer_id"].unique().to_list()
+    n_cold = len(all_cids) - len(gt_users)
+    print(f"Validation buyers: {len(gt_users):,} / All customers: {len(all_cids):,} "
+          f"(cold-start: {n_cold:,})")
+    print(f"Rounds: {args.rounds}, Sample: {args.n_users:,}/round from ALL customers\n")
 
     base_seed = args.seed if args.seed is not None else RANDOM_SEED
     rng = np.random.RandomState(base_seed)
     seeds = rng.randint(0, 99999, size=args.rounds)
     print(f"  Base seed: {base_seed}, first 5 seeds: {seeds[:5].tolist()}")
     results = []
+    gt_rates = []
     t0 = time.time()
 
     for i, seed in enumerate(seeds):
         chunk_rng = np.random.RandomState(seed)
         ids = sorted(chunk_rng.choice(
-            gt_users, size=min(args.n_users, len(gt_users)), replace=False
+            all_cids, size=min(args.n_users, len(all_cids)), replace=False
         ).tolist())
 
         subs, _ = _predict_loop(fusion, feat_builder, ranker, ids, top_k=12)
@@ -79,6 +83,8 @@ def sample_validation(args):
                  for s in subs}
         eval_gt = {u: gt[u] for u in ids if u in gt}
         eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
+        gt_rate = len(eval_gt) / max(len(ids), 1)
+        gt_rates.append(gt_rate)
         if not eval_preds:
             results.append(0.0)
         else:
@@ -92,10 +98,13 @@ def sample_validation(args):
             std_sofar = np.std(results, ddof=1) if len(results) > 1 else 0
             print(f"  [{i+1:>3}/{args.rounds}] "
                   f"mean={mean_sofar:.6f} std={std_sofar:.6f} "
+                  f"gt_rate={gt_rate:.2%} "
                   f"elapsed={elapsed:.0f}s eta={eta:.0f}s")
 
     results = np.array(results)
-    print(f"\n=== Results ({args.rounds} rounds × {args.n_users:,} users) ===")
+    gt_rates = np.array(gt_rates)
+    print(f"\n=== Results ({args.rounds} rounds × {args.n_users:,} users from ALL customers) ===")
+    print(f"  Avg GT rate/sample: {gt_rates.mean():.1%} (~{gt_rates.mean() * args.n_users:.0f} validation buyers/round)")
     print(f"  Mean MAP@12:  {results.mean():.6f}")
     print(f"  Std:          {results.std(ddof=1):.6f}")
     print(f"  Min:          {results.min():.6f}")
@@ -107,16 +116,22 @@ def sample_validation(args):
 
 
 def full_validation(args):
-    """在所有验证买家上全量评估"""
+    """在全量用户上预测，在验证期买家中算 MAP@12（模拟 Kaggle 评估）"""
     gt, gt_users, feat_builder, fusion, ranker = load()
     print(f"Validation buyers: {len(gt_users):,}")
-    print("Running full evaluation...")
+
+    # 获取全部客户 ID（不在 gt 中的 = 沉默用户/冷启动）
+    all_cids = feat_builder.customers["customer_id"].unique().to_list()
+    n_cold = len(all_cids) - len(gt_users)
+    print(f"All customers: {len(all_cids):,} (cold-start: {n_cold:,})")
+    print("Running prediction on ALL customers...")
     t0 = time.time()
 
-    # _predict_loop 自动分块
-    subs, _ = _predict_loop(fusion, feat_builder, ranker, gt_users, top_k=12)
+    # _predict_loop 对所有用户预测
+    subs, _ = _predict_loop(fusion, feat_builder, ranker, all_cids, top_k=12)
     preds = {s["customer_id"]: [int(a) for a in s["prediction"].split()]
              for s in subs}
+    # 只在验证期买家中算 MAP（Kaggle 评估逻辑）
     eval_gt = {u: gt[u] for u in gt_users if u in gt}
     eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
 
@@ -126,9 +141,12 @@ def full_validation(args):
     n_covered = sum(1 for u in eval_gt if any(
         aid in eval_gt.get(u, set()) for aid in eval_preds.get(u, [])
     ))
+    n_predicted = len(preds)
+    n_cold_predicted = sum(1 for u in preds if u not in gt)
 
-    print(f"\n=== Full Validation ===")
-    print(f"  Users evaluated: {len(eval_preds):,}/{len(eval_gt):,} ({coverage:.1%})")
+    print(f"\n=== Full Validation (all customers → GT subset) ===")
+    print(f"  Total predicted:   {n_predicted:,} (cold-start in predictions: {n_cold_predicted:,})")
+    print(f"  Users evaluated:   {len(eval_preds):,}/{len(eval_gt):,} ({coverage:.1%})")
     print(f"  Users with >=1 hit: {n_covered:,}")
     print(f"  Avg GT items/user: {avg_gt:.2f}")
     print(f"  MAP@12:           {m:.6f}")
