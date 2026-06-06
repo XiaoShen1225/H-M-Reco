@@ -68,7 +68,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _ch_names = ChannelRegistry().enabled_names()
         self._recall_feature_names = [
             f"recall_channel_{ch}" for ch in _ch_names
-        ] + [f"recall_rank_{ch}" for ch in _ch_names]
+        ] + ["recall_channel_rank_norm"]
         # Feature Store: Parquet 文件路径（大型用户级表）
         self._fs_paths = {}
 
@@ -121,7 +121,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _ch_names = ChannelRegistry().enabled_names()
         obj._recall_feature_names = [
             f"recall_channel_{ch}" for ch in _ch_names
-        ] + [f"recall_rank_{ch}" for ch in _ch_names]
+        ] + ["recall_channel_rank_norm"]
         obj._fs_paths = {}
         obj._user_stats_cache = None
         obj._cust_age_median = 30
@@ -209,50 +209,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 item_stats = item_stats.with_columns(
                     pl.col(col).rank(descending=True).alias(f"item_rank_{d}d")
                 )
-
-        # 商品首次销售距今天数（冷启动信号：区分新品无销量 vs 滞销品）
-        first_sale = (
-            h.lazy().group_by("article_id")
-            .agg(
-                ((max_date - pl.col("t_dat").min()).dt.total_days())
-                .cast(pl.Int32).alias("item_days_since_first_sale")
-            )
-            .collect(streaming=True)
-        )
-        item_stats = item_stats.join(first_sale, on="article_id", how="left")
-
-        # 价格在同类目中的 z-score 和百分位（绝对价格无意义，类目内相对价格才有区分度）
-        if "price" in self.articles.columns and "product_type_name" in self.articles.columns:
-            art_with_type = self.articles.select([
-                pl.col("article_id").cast(pl.Int32),
-                pl.col("price").cast(pl.Float32),
-                pl.col("product_type_name").cast(pl.Utf8),
-            ])
-            price_type_stats = (
-                art_with_type.lazy()
-                .group_by("product_type_name")
-                .agg([
-                    pl.col("price").mean().alias("_type_price_mean"),
-                    pl.col("price").std().fill_null(0.0).alias("_type_price_std"),
-                ])
-                .collect(streaming=True)
-            )
-            pws = art_with_type.join(price_type_stats, on="product_type_name", how="left")
-            pws = pws.with_columns(
-                ((pl.col("price") - pl.col("_type_price_mean"))
-                 / pl.col("_type_price_std").fill_null(1.0))
-                  .alias("price_zscore_in_type"),
-                ((pl.col("price").rank() - 1)
-                 / (pl.col("price").count() - 1).fill_null(1.0))
-                  .over("product_type_name")
-                  .alias("price_percentile_in_type"),
-            )
-            price_feats = pws.select([
-                pl.col("article_id"),
-                pl.col("price_zscore_in_type").cast(pl.Float32),
-                pl.col("price_percentile_in_type").cast(pl.Float32),
-            ])
-            item_stats = item_stats.join(price_feats, on="article_id", how="left")
 
         # 压缩数值 dtype: Int64→Int32（~100K 行，每列省 4 字节），常驻内存节省 ~30 MB
         item_stats = item_stats.with_columns(
@@ -369,97 +325,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
               .otherwise(0.0)
               .alias("user_avg_interval")
         )
-
-        # 用户首次购买距今天数（用户资历/忠诚度）
-        u_since_first = (
-            h.lazy().group_by("customer_id")
-            .agg(
-                ((max_date - pl.col("t_dat").min()).dt.total_days())
-                .cast(pl.Int32).alias("user_days_since_first")
-            )
-            .collect(streaming=True)
-        )
-        user_stats = user_stats.join(u_since_first, on="customer_id", how="left")
-
-        # 用户平均购物篮大小（单次购买件数）
-        basket_sizes = (
-            h.lazy().group_by(["customer_id", "t_dat"])
-            .agg(pl.len().alias("_bs"))
-            .group_by("customer_id")
-            .agg(pl.col("_bs").mean().alias("user_basket_size_avg"))
-            .collect(streaming=True)
-        )
-        user_stats = user_stats.join(basket_sizes, on="customer_id", how="left")
-
-        # 购买频率趋势：近期(30d) vs 前期(30-90d)，>1=加速，<1=减速
-        freq_recent = (
-            h.lazy().filter(pl.col("t_dat") >= max_date - timedelta(days=30))
-            .group_by("customer_id").agg(pl.len().alias("_freq_recent"))
-        )
-        freq_earlier = (
-            h.lazy().filter(
-                (pl.col("t_dat") >= max_date - timedelta(days=90))
-                & (pl.col("t_dat") < max_date - timedelta(days=30))
-            )
-            .group_by("customer_id").agg(pl.len().alias("_freq_earlier"))
-        )
-        freq_trend = (
-            freq_recent.join(freq_earlier, on="customer_id", how="outer")
-            .fill_null(0)
-            .with_columns(
-                (pl.col("_freq_recent") / (pl.col("_freq_earlier") + 1))
-                  .cast(pl.Float32)
-                  .alias("user_purchase_freq_trend")
-            )
-            .select(["customer_id", "user_purchase_freq_trend"])
-            .collect(streaming=True)
-        )
-        user_stats = user_stats.join(freq_trend, on="customer_id", how="left")
-
-        # 用户品类熵（购买多样性，基于 product_type_name 的香农熵）
-        if "product_type_name" in self.articles.columns:
-            art_types = self.articles.select([
-                pl.col("article_id"),
-                pl.col("product_type_name").cast(pl.Utf8),
-            ])
-            h_types = h.select(["customer_id", "article_id"]).join(
-                art_types, on="article_id", how="inner"
-            )
-            type_counts = (
-                h_types.lazy()
-                .group_by(["customer_id", "product_type_name"])
-                .agg(pl.len().alias("_n"))
-                .collect(streaming=True)
-            )
-            user_totals = (
-                type_counts.lazy()
-                .group_by("customer_id")
-                .agg(pl.col("_n").sum().alias("_total"))
-                .collect()
-            )
-            tc_with_total = type_counts.join(user_totals, on="customer_id")
-            tc_with_total = tc_with_total.with_columns(
-                (pl.col("_n").cast(pl.Float64) / pl.col("_total").cast(pl.Float64)).alias("_p")
-            )
-            tc_with_total = tc_with_total.with_columns(
-                pl.when(pl.col("_p") > 0)
-                  .then(-pl.col("_p") * pl.col("_p").log(2))
-                  .otherwise(0.0)
-                  .alias("_entropy_term")
-            )
-            user_entropy = (
-                tc_with_total.lazy()
-                .group_by("customer_id")
-                .agg(pl.col("_entropy_term").sum().alias("user_category_entropy"))
-                .collect()
-            )
-            user_stats = user_stats.join(
-                user_entropy.select([
-                    pl.col("customer_id").cast(pl.Utf8),
-                    pl.col("user_category_entropy").cast(pl.Float32),
-                ]),
-                on="customer_id", how="left"
-            )
 
         self._user_stats = user_stats
         # 压缩 dtype: Int64→Int32, Float64→Float32（节省 ~50 MB）
@@ -890,7 +755,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             names += cust_cols
 
         names += sorted([
-            "item_is_new_arrival",
             "item_popularity_ratio",
             "user_item_affinity",
             "user_recency_score",
@@ -1206,9 +1070,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
               .then(pl.col("user_item_count") / (pl.col("item_unique_customers") + 1))
               .otherwise(0.0)
               .alias("user_item_share"),
-            pl.when(pl.col("item_days_since_first_sale").is_not_null() & (pl.col("item_days_since_first_sale") <= 30))
-              .then(1).otherwise(0).cast(pl.Int8)
-              .alias("item_is_new_arrival"),
         ]
 
         # ── 时序衰减热度 ──
@@ -1333,26 +1194,20 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             }, orient="row")
 
             pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
-            for ch in CHANNELS:
-                pairs = pairs.with_columns(
-                    pl.col("_ch").fill_null("").eq(pl.lit(ch)).cast(pl.Int8).alias(f"recall_channel_{ch}")
-                )
-            # Per-channel normalized rank: rank/max_rank for items from that channel, else 0
-            for ch in CHANNELS:
-                ch_mask = meta_df["_ch"] == ch
-                ch_max = max(meta_df.filter(ch_mask)["_rk"].max(), 1) if ch_mask.any() else 1
-                pairs = pairs.with_columns(
-                    pl.when(pl.col("_ch") == ch)
-                      .then(pl.col("_rk").cast(pl.Float32) / ch_max)
-                      .otherwise(0.0)
-                      .alias(f"recall_rank_{ch}")
-                )
+            # 一次性计算所有通道标记和共识排名（单个 with_columns 减少中间物化）
+            max_rank = max(meta_df["_rk"].max(), 1)
+            pairs = pairs.with_columns([
+                pl.col("_ch").fill_null("").eq(pl.lit(ch)).cast(pl.Int8).alias(f"recall_channel_{ch}")
+                for ch in CHANNELS
+            ] + [
+                (pl.col("_rk").fill_null(0).cast(pl.Float32) / max_rank).alias("recall_channel_rank_norm")
+            ])
             pairs = pairs.drop(["_ch", "_rk"])
         else:
-            for ch in CHANNELS:
-                pairs = pairs.with_columns(pl.lit(0).cast(pl.Int8).alias(f"recall_channel_{ch}"))
-            for ch in CHANNELS:
-                pairs = pairs.with_columns(pl.lit(0.0).cast(pl.Float32).alias(f"recall_rank_{ch}"))
+            pairs = pairs.with_columns(
+                [pl.lit(0).cast(pl.Int8).alias(f"recall_channel_{ch}") for ch in CHANNELS]
+                + [pl.lit(0.0).cast(pl.Float32).alias("recall_channel_rank_norm")]
+            )
 
         # ── 复购特征 (Feature Store 按需加载) ──
         ref_date = self._ref_date

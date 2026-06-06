@@ -81,8 +81,6 @@ DROPPED_FEATURES = {
     "user_bought_product_group_name",
     # user_*_count: 被 share 特征覆盖
     "user_department_no_count", "user_product_type_name_count",
-    # item_popularity_ratio: 与 item_sales_count 高度相关 (r>0.95)，冗余
-    "item_popularity_ratio",
 }
 
 # ── 训练参数 ──────────────────────────────────────────
