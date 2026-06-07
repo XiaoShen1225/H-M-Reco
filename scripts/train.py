@@ -17,13 +17,13 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 
 import polars as pl
 from hm_recommender.config import (
-    get_cache_dirs, MODEL_PATH, OUTPUT_DIR, ensure_output_dir,
+    get_cache_dirs, MODEL_PATH, OUTPUT_DIR, ensure_output_dir, VISUAL_BACKBONE,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
 from hm_recommender.pipeline import _simple_holdout_split
-from hm_recommender.recall import MultiRecallFusion
+from hm_recommender.recall import MultiRecallFusion, UserIndex
 from hm_recommender.experiment import ChannelRegistry
 
 
@@ -55,7 +55,13 @@ def train_submission(sample_frac=None, full=False):
     v_clean = tc.transform(valid, filter_price=False)
 
     print("加载 Feature Store ...")
-    feat_builder = FeatureBuilder.from_cache(feat_store_dir, a_clean, c_clean, h_clean)
+    from hm_recommender.recall.visual_sim import get_visual_service
+    visual_svc = get_visual_service(
+        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
+    user_idx = UserIndex(h_clean)
+    feat_builder = FeatureBuilder.from_cache(
+        feat_store_dir, a_clean, c_clean, h_clean,
+        visual_sim_service=visual_svc, user_index=user_idx)
 
     print("加载召回融合 (共识排序) ...")
     ch_cache_dir = cache_dirs["channel_cache_dir"]

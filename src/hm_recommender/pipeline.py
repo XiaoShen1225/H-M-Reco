@@ -8,13 +8,14 @@ import polars as pl
 
 from .config import (
     RANDOM_SEED, TOP_K, OUTPUT_DIR, FEAT_STORE_DIR, RECALL_CACHE_DIR,
-    MODEL_PATH, ensure_output_dir,
+    MODEL_PATH, ensure_output_dir, VISUAL_BACKBONE, get_cache_dirs,
 )
 from .data import load_data, split_train_valid, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from .recall import (
     MultiRecallFusion, UserIndex,
 )
 from .features import FeatureBuilder
+from .recall.visual_sim import get_visual_service
 from .models import TrainingSampleBuilder, LGBMRanker
 from .evaluation import ground_truth_from_transactions, mapk, recall_at_k, cv_significance_test
 from .experiment import ChannelRegistry
@@ -320,7 +321,12 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         # ── 阶段 1: FeatureBuilder 先建（峰值内存隔离）──
         t_fb = time.time()
         with memory_tracker("feature_building", enable_tracemalloc=False):
-            feat_builder = FeatureBuilder(articles_clean, customers_clean, history_clean, store_dir=FEAT_STORE_DIR)
+            visual_svc = get_visual_service(
+                get_cache_dirs(full=False)["cache_dir"], backbone=VISUAL_BACKBONE)
+            feat_builder = FeatureBuilder(articles_clean, customers_clean, history_clean,
+                                          store_dir=FEAT_STORE_DIR,
+                                          visual_sim_service=visual_svc,
+                                          user_index=user_idx)
         logger.info(f"  FeatureBuilder: {time.time()-t_fb:.1f}s")
 
         # ── 阶段 2: 召回通道 ──

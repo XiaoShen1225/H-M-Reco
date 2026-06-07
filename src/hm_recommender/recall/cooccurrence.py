@@ -1,11 +1,12 @@
 """
-通道: 共现协同过滤召回 — Item-based CF with Jaccard similarity
+通道: 共现协同过滤召回 — Item-based CF with time-weighted Jaccard + visual fill
 
-"买了 A 的用户也买了 B"：从历史交易构建 item-item 共现矩阵，
-用 Jaccard 相似度归一化，为每个用户基于已购商品推荐相似商品。
+时间衰减共现 + numba 加速 + 视觉补充（Jaccard 优先，视觉仅填空位）
 """
+import math
 import numpy as np
 from scipy.sparse import csr_matrix, lil_matrix
+from numba import njit
 from ..utils import get_logger
 
 logger = get_logger(__name__)
@@ -13,39 +14,92 @@ logger = get_logger(__name__)
 from .base import AbstractRecallChannel
 
 
-class CooccurrenceRecall(AbstractRecallChannel):
-    """Item-based CF: 购买共现 → Jaccard 相似度 → top-k 召回
+@njit(cache=True)
+def _compute_jaccard_edges(indptr, indices, data, item_pop, min_cooccur, top_n):
+    """numba: 从 CSR 共现矩阵计算 top-N Jaccard 边 → (src, dst, score) 数组"""
+    n_items = len(item_pop)
+    nnz = len(data)
+    out_src = np.empty(nnz, dtype=np.int32)
+    out_dst = np.empty(nnz, dtype=np.int32)
+    out_score = np.empty(nnz, dtype=np.float32)
+    out_count = 0
 
-    构建 user-item 二值矩阵，用 U^T @ U 高效计算共现次数，
-    Jaccard 归一化后每个 item 保留 top-N 最相似 item。
-    召回时累加用户已购 item 的相似度向量，返回 top-k。
+    for i in range(n_items):
+        pop_i = item_pop[i]
+        if pop_i <= 0.0:
+            continue
+        start = indptr[i]
+        end = indptr[i + 1]
+        n_edges = end - start
+        row_cols = np.empty(n_edges, dtype=np.int32)
+        row_scores = np.empty(n_edges, dtype=np.float32)
+        row_n = 0
+
+        for k in range(start, end):
+            j = indices[k]
+            co = data[k]
+            if i == j or co < min_cooccur:
+                continue
+            denom = pop_i + item_pop[j] - co
+            if denom > 0.0:
+                score = co / denom
+                if score > 0.0:
+                    row_cols[row_n] = j
+                    row_scores[row_n] = score
+                    row_n += 1
+
+        if row_n > top_n:
+            cutoff = row_n - top_n
+            part_idx = np.argpartition(row_scores[:row_n], cutoff)[cutoff:]
+            sort_idx = part_idx[np.argsort(-row_scores[:row_n][part_idx])]
+            keep = sort_idx[:top_n]
+        else:
+            keep = np.arange(row_n)
+
+        for idx in keep:
+            out_src[out_count] = i
+            out_dst[out_count] = row_cols[idx]
+            out_score[out_count] = row_scores[idx]
+            out_count += 1
+
+    return out_src[:out_count], out_dst[:out_count], out_score[:out_count]
+
+
+class CooccurrenceRecall(AbstractRecallChannel):
+    """Item-based CF: 时间加权共现 → Jaccard + 视觉补充 → top-k 召回
+
+    时间衰减: weight = exp(-λ × days_ago)，λ 越大越重视近期购买。
+    默认 λ=0.01 → 半衰期 ~69 天。
     """
 
     channel_name = "cooccurrence"
 
     def __init__(self, articles, history, top_k=200, top_n_sim=200,
-                 min_cooccur=2, user_index=None):
+                 min_cooccur=2, user_index=None, visual_sim_service=None,
+                 time_weight_lambda=0.02):
         self._top_k = top_k
         self._top_n_sim = top_n_sim
         self._min_cooccur = min_cooccur
+        self._visual_sim = visual_sim_service
+        self._time_weight_lambda = time_weight_lambda
 
         self._article_ids = np.array(articles["article_id"].to_list(), dtype=np.int32)
-
-        self._user_index = user_index  # UserIndex instance (has get_items(str_uid))
+        self._user_index = user_index
 
         self._item_to_idx: dict[int, int] = {}
         self._idx_to_item: dict[int, int] = {}
         self._sim_matrix: csr_matrix | None = None
 
-        # 冷启动 fallback: 全局热门
         pop_counts = history["article_id"].value_counts()
         self._global_pop = [int(a) for a in pop_counts.head(300)["article_id"].to_list()]
 
         self._build(history)
 
     def _build(self, history):
-        """构建 user-item 矩阵 → 共现 → Jaccard 相似度"""
-        logger.info("  CooccurrenceRecall: 构建 item-item 共现矩阵...")
+        """构建时间加权 user-item 矩阵 → 共现 → numba Jaccard + 视觉补充"""
+        lam = self._time_weight_lambda
+        logger.info(f"  CooccurrenceRecall: 构建 item-item 共现矩阵 (λ={lam})...")
+        use_visual = self._visual_sim is not None
 
         # 建立 item → col index 映射
         item_ids = history["article_id"].unique().to_list()
@@ -53,7 +107,7 @@ class CooccurrenceRecall(AbstractRecallChannel):
         self._idx_to_item = {i: int(a) for i, a in enumerate(item_ids)}
         n_items = len(self._item_to_idx)
 
-        # 建立 user → row index 映射（优先复用 UserIndex.uid_map）
+        # 建立 user → row index 映射
         if self._user_index is not None:
             uid_map = self._user_index.uid_map
         else:
@@ -61,70 +115,94 @@ class CooccurrenceRecall(AbstractRecallChannel):
             uid_map = {str(u): i for i, u in enumerate(user_ids)}
         n_users = len(uid_map)
 
-        # 构建 user-item 二值矩阵 (CSR) — 分 chunk 收集 numpy，避免 31.8M Python int
-        row_chunks, col_chunks = [], []
-        for batch in history.select(["customer_id", "article_id"]).iter_slices(500000):
-            r_list, c_list = [], []
+        # 时间加权 user-item 矩阵 — 分 chunk 向量化计算权重
+        max_date = history["t_dat"].max()
+        row_chunks, col_chunks, val_chunks = [], [], []
+        for batch in history.select(["customer_id", "article_id", "t_dat"]).iter_slices(500000):
+            r_arr = np.empty(len(batch), dtype=np.int32)
+            c_arr = np.empty(len(batch), dtype=np.int32)
+            v_arr = np.empty(len(batch), dtype=np.float32)
+            n = 0
             for row in batch.iter_rows(named=True):
                 r = uid_map.get(str(row["customer_id"]))
                 c = self._item_to_idx.get(int(row["article_id"]))
                 if r is not None and c is not None:
-                    r_list.append(r)
-                    c_list.append(c)
-            if r_list:
-                row_chunks.append(np.array(r_list, dtype=np.int32))
-                col_chunks.append(np.array(c_list, dtype=np.int32))
+                    r_arr[n] = r
+                    c_arr[n] = c
+                    days = (max_date - row["t_dat"]).days
+                    v_arr[n] = math.exp(-lam * days)
+                    n += 1
+            row_chunks.append(r_arr[:n])
+            col_chunks.append(c_arr[:n])
+            val_chunks.append(v_arr[:n])
+
         rows = np.concatenate(row_chunks) if row_chunks else np.array([], dtype=np.int32)
         cols = np.concatenate(col_chunks) if col_chunks else np.array([], dtype=np.int32)
+        vals = np.concatenate(val_chunks) if val_chunks else np.array([], dtype=np.float32)
 
-        U = csr_matrix(
-            (np.ones(len(rows), dtype=np.float32), (rows, cols)),
-            shape=(n_users, n_items)
-        )
+        U = csr_matrix((vals, (rows, cols)), shape=(n_users, n_items), dtype=np.float32)
         nnz = len(rows)
-        del row_chunks, col_chunks, rows, cols
-        logger.info(f"    U: {n_users:,} users x {n_items:,} items, {nnz:,} nnz")
+        del row_chunks, col_chunks, val_chunks, rows, cols, vals
+        logger.info(f"    U: {n_users:,} users x {n_items:,} items, {nnz:,} nnz (λ={lam})")
 
-        # 共现矩阵: C = U^T @ U → (n_items x n_items)
-        # C[i,j] = 同时购买了 item_i 和 item_j 的用户数（默认 float64）
+        # 加权共现: C = U^T @ U, U 的值是时间权重 → C[i,j] = Σ u exp(-λ·d_ui) · exp(-λ·d_uj)
         UT = U.T.tocsr()
         C = UT @ U
-        U = UT = None  # free memory
-        C.data = C.data.astype(np.float32)  # 立即减半: float64→float32
+        U = UT = None
+        C.data = C.data.astype(np.float32)
+        logger.info(f"    C: {C.nnz:,} nnz")
 
         item_pop = np.array(C.diagonal(), dtype=np.float32).ravel()
 
-        # Jaccard 归一化 — 直接在 CSR indptr 上迭代，跳过 LIL 转换（省 ~4 GB）
+        # ── numba 加速 Jaccard 计算 ──
+        j_src, j_dst, j_scores = _compute_jaccard_edges(
+            C.indptr, C.indices, C.data, item_pop,
+            np.int32(self._min_cooccur), np.int32(self._top_n_sim))
+        logger.info(f"    Jaccard edges: {len(j_src):,} (numba)")
+
+        # 构建 sim LIL 矩阵：先填入 Jaccard top-N 边
         sim = lil_matrix((n_items, n_items), dtype=np.float32)
-        keep_count = 0
+        jaccard_per_item = np.bincount(j_src, minlength=n_items)
+        for idx in range(len(j_src)):
+            i, j, s = j_src[idx], j_dst[idx], j_scores[idx]
+            if s > 0:
+                sim[i, j] = s
+        C = None
+        keep_j = len(j_src)
 
-        for i in range(n_items):
-            if item_pop[i] == 0:
-                continue
-            start, end = C.indptr[i], C.indptr[i+1]
-            if start == end:
-                continue
+        # ── 视觉补充: 仅填充 Jaccard 边不足 top_n_sim 的 item ──
+        vis_added = 0
+        if use_visual:
+            img_article_set = self._visual_sim.has_image
+            vis_items = [aid for aid in item_ids if aid in img_article_set]
+            logger.info(f"    visual: {len(vis_items):,}/{n_items:,} items have images")
+            vis_neighbors = self._visual_sim.top_similar_batch(vis_items, k=50)
 
-            scores = []
-            for k in range(start, end):
-                j = C.indices[k]
-                co = C.data[k]
-                if i == j or co < self._min_cooccur:
+            for i in range(n_items):
+                n_j = jaccard_per_item[i]
+                if n_j >= self._top_n_sim:
                     continue
-                denom = item_pop[i] + item_pop[j] - co
-                if denom > 0:
-                    scores.append((j, co / denom))
+                aid_i = self._idx_to_item[i]
+                if aid_i not in vis_neighbors:
+                    continue
+                jaccard_cols = set(sim[i].rows[0]) if n_j > 0 else set()
+                slots = self._top_n_sim - n_j
+                added = 0
+                for nbr_aid, vis_sim in vis_neighbors[aid_i]:
+                    j = self._item_to_idx.get(nbr_aid)
+                    if j is None or i == j or j in jaccard_cols or vis_sim <= 0:
+                        continue
+                    sim[i, j] = vis_sim * 0.005  # 低权重，排在 Jaccard 边之后
+                    vis_added += 1
+                    added += 1
+                    if added >= slots:
+                        break
 
-            if scores:
-                scores.sort(key=lambda x: x[1], reverse=True)
-                for j, s in scores[:self._top_n_sim]:
-                    sim[i, j] = s
-                    keep_count += 1
-
-        C = None  # 释放共现矩阵
         self._sim_matrix = sim.tocsr()
-        logger.info(f"    sim: {n_items:,} items, {keep_count:,} edges "
-                    f"(avg {keep_count/max(1,n_items):.0f}/item)")
+        total = keep_j + vis_added
+        logger.info(f"    sim: {n_items:,} items, {total:,} edges "
+                    f"(Jaccard: {keep_j:,}, visual: {vis_added:,}, "
+                    f"avg {total / max(1, n_items):.0f}/item)")
 
     def recall_one(self, user_id: str, k: int | None = None) -> list[int]:
         if k is None:
@@ -137,18 +215,15 @@ class CooccurrenceRecall(AbstractRecallChannel):
             k = self._top_k
 
         result = {}
-        n_items = len(self._item_to_idx)
         sim = self._sim_matrix
 
         for uid in user_ids:
             uid_str = str(uid)
-            # 收集该用户已购 item 的 col index
             seed_indices = []
             if self._user_index is not None:
                 items = self._user_index.get_items(uid_str)
                 for aid in items:
-                    aid_int = int(aid)
-                    idx = self._item_to_idx.get(aid_int)
+                    idx = self._item_to_idx.get(int(aid))
                     if idx is not None:
                         seed_indices.append(idx)
 
@@ -156,15 +231,12 @@ class CooccurrenceRecall(AbstractRecallChannel):
                 result[uid_str] = self._global_pop[:k]
                 continue
 
-            # 稀疏累加: 取 seed items 的相似度行 → sum across seeds (CSR native, 无密集化)
-            sub_sim = sim[seed_indices]  # (n_seeds, n_items) CSR
+            sub_sim = sim[seed_indices]
             scores = np.array(sub_sim.sum(axis=0)).ravel()
 
-            # 标记已购 item 为 -inf
             for idx in seed_indices:
                 scores[idx] = -np.inf
 
-            # top-k
             n_needed = min(k, int(np.sum(scores > 0)))
             if n_needed == 0:
                 result[uid_str] = self._global_pop[:k]
@@ -189,10 +261,9 @@ class CooccurrenceRecall(AbstractRecallChannel):
 
         return result
 
-    # ── 通道状态缓存: 避免每次重建共现矩阵 ──
+    # ── 通道状态缓存 ──
 
     def save(self, cache_dir: str):
-        """保存共现矩阵 + 映射到磁盘"""
         import os, json, pathlib
         from scipy.sparse import save_npz
         pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -201,13 +272,13 @@ class CooccurrenceRecall(AbstractRecallChannel):
             "item_to_idx": {str(k): v for k, v in self._item_to_idx.items()},
             "idx_to_item": {str(k): v for k, v in self._idx_to_item.items()},
             "global_pop": self._global_pop,
+            "time_weight_lambda": self._time_weight_lambda,
         }
         with open(os.path.join(cache_dir, "mappings.json"), "w") as f:
             json.dump(mappings, f)
 
     @classmethod
     def from_cache(cls, cache_dir: str, user_index=None):
-        """从磁盘缓存加载共现矩阵，跳过构建共现的繁重计算"""
         import os, json
         from scipy.sparse import load_npz
         obj = cls.__new__(cls)
@@ -216,10 +287,12 @@ class CooccurrenceRecall(AbstractRecallChannel):
         obj._min_cooccur = 2
         obj._user_index = user_index
         obj._article_ids = None
+        obj._visual_sim = None
         obj._sim_matrix = load_npz(os.path.join(cache_dir, "sim_matrix.npz"))
         with open(os.path.join(cache_dir, "mappings.json")) as f:
             m = json.load(f)
         obj._item_to_idx = {int(k): v for k, v in m["item_to_idx"].items()}
         obj._idx_to_item = {int(k): v for k, v in m["idx_to_item"].items()}
         obj._global_pop = m["global_pop"]
+        obj._time_weight_lambda = m.get("time_weight_lambda", 0.01)
         return obj

@@ -16,9 +16,9 @@ from datetime import timedelta
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
 
-from hm_recommender.config import get_cache_dirs, MODEL_PATH, RANDOM_SEED
+from hm_recommender.config import get_cache_dirs, MODEL_PATH, RANDOM_SEED, VISUAL_BACKBONE
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.recall import MultiRecallFusion
+from hm_recommender.recall import MultiRecallFusion, UserIndex
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
@@ -46,6 +46,15 @@ def load():
     gt_users = sorted(gt.keys())
 
     feat_builder = FeatureBuilder.from_cache(cache_dirs["feat_store_dir"], a_clean, c_clean, h_clean)
+    # 注入视觉相似度服务（与训练时保持一致）
+    from hm_recommender.recall.visual_sim import get_visual_service
+    visual_svc = get_visual_service(
+        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
+    user_idx = UserIndex(h_clean)
+    feat_builder._visual_sim = visual_svc
+    feat_builder._user_index = user_idx
+    feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
+    feat_builder.feature_names_ = feat_builder._build_feature_names()
     registry = ChannelRegistry()
     fusion = MultiRecallFusion.from_channel_caches(
         cache_dirs["channel_cache_dir"], budgets=registry.get_budgets(),

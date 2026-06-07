@@ -11,7 +11,7 @@
 | 验证期 | 最后 7 天 | `t_dat >= max_date - 7 days` |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
 | MAP@12 基线 | ~0.0286 | 5 seed × 5000 验证期买家采样均值 |
-| Recall@300 | ~28% | 8 通道融合在全体验证期买家上的召回 |
+| Recall@300 | ~28% | 8 通道融合在全体验证期买家上的召回 (cooccurrence 已提升至 12.25%) |
 | best_iteration | 626 | lr=0.011252, 共识 rank, 15000 chunk |
 
 **关键边界**：MAP@12 只在验证期买家上计算（有 GT）。非验证期买家**无法评估 MAP**，只能做冷启动填充。
@@ -38,7 +38,7 @@
 
 活跃通道（8 个）：rule, price_range, profile, repurchase, cooccurrence, item2vec, trending, complement
 
-待评估（`enabled: False`）：visual (ResNet50/ViT-B/16 + FAISS + 双策略, 105K 图片, 99.6% 覆盖率)
+视觉基础设施：ViT-B/16 + FAISS 已部署为 VisualSimilarityService 共享单例，注入 cooccurrence (视觉边填补, +83% R@300) 和 FeatureBuilder (3 个视觉相似度排序特征)
 
 已弃用（`enabled: False`）：ALS, Two-Tower, Content, Geo, SVD, item_attribute, global_hot
 
@@ -92,6 +92,11 @@ Feature Store 重建步骤：`prepare_features.py → output/cache/features/`
 5. 重新训练模型
 
 详见 spec §9。
+
+## 共现通道
+
+时间加权 Jaccard (`CooccurrenceRecall`, λ=0.02, 半衰期 ~35 天), numba 加速。
+视觉相似度边仅填充 Jaccard 不足的槽位，权重 0.005（远低于 Jaccard 正常值）。
 
 ## 项目开发规则
 

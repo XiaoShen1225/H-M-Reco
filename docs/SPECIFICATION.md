@@ -1,6 +1,6 @@
 # H&M 推荐系统 — 行为规范文档 (Specification)
 
-**Version**: 2.0 | **Last Updated**: 2026-06-06 | **Audience**: AI agent + 开发者
+**Version**: 2.1 | **Last Updated**: 2026-06-07 | **Audience**: AI agent + 开发者
 
 ---
 
@@ -234,22 +234,40 @@ Step 10: 验证 MAP@12
 | profile | 12.99% | **N** (退化) | 用户画像分组热门 |
 | repurchase | — | Y | 用户历史复购 |
 | complement | 7.23% | Y | 同交易互补 |
-| cooccurrence | 6.69% | Y | Item-Jaccard 共现 |
+| cooccurrence | 12.25% | Y | 时间加权 Jaccard (λ=0.02, 半衰期~35天) + numba + 视觉补充 (4.99M 视觉边) |
 | item2vec | 6.08% | Y | Word2Vec 序列嵌入 |
 
-### 5.2 待评估通道 (`enabled: False`，等待 R@300 验证)
+### 5.2 视觉相似度基础设施 (`VisualSimilarityService`)
 
-| 通道 | 技术 | 状态 |
-|------|------|------|
-| visual | ResNet50 (2048-dim) / ViT-B/16 (768-dim) + FAISS IndexFlatIP + 双检索策略 (mean_pool/item_level)，覆盖 105,100 商品 (99.6%) | 缓存构建中 (~52 min GPU) |
+ViT-B/16 (768-dim) + FAISS IndexFlatIP 已部署为**共享单例服务**，覆盖 105,100 商品 (99.6%)。
+不作为独立召回通道（R@300 仅 1.63%），而是注入到：
 
-### 5.3 已弃用通道 (`enabled: False`)
+| 注入点 | 方式 | 效果 |
+|--------|------|------|
+| **CooccurrenceRecall** | 视觉边填补 Jaccard 稀疏对 (占 88% 边) | R@300: 6.69% → 12.25% (+83%) |
+| **FeatureBuilder (排序)** | 3 个视觉相似度特征 (`vis_sim_max`, `vis_sim_top3_mean`, `vis_sim_latest`) | 待评估 |
+| **RepurchaseRecall** | 视觉扩展复购 (待实现) | — |
+
+### 5.3 共现时间加权
+
+`CooccurrenceRecall._build()` 使用指数时间衰减: `weight = exp(-λ × days_ago)`
+
+| λ | 半衰期 | R@300 | vs 二值 |
+|---|--------|-------|---------|
+| 0 (二值) | ∞ | 0.0671 | baseline |
+| 0.005 | ~139天 | 0.0974 | +45% |
+| 0.010 | ~69天 | 0.1088 | +62% |
+| **0.020** | **~35天** | **0.1224** | **+82%** |
+
+numba `@njit` 加速 Jaccard 边提取 (~4s vs ~20s Python)，总构建时间 ~140s/trial。
+
+### 5.4 已弃用通道 (`enabled: False`)
 
 | 通道 | 弃用原因 |
 |------|----------|
 | ALS, Two-Tower, Content, SVD, item_attribute, global_hot, Geo | R@300 过低或无效 |
 
-### 5.4 添加/移除通道流程
+### 5.5 添加/移除通道流程
 
 1. 修改 `experiment.py` `_CHANNEL_DEFS`（enabled, budget, weight）
 2. 修改 `src/hm_recommender/recall/__init__.py`

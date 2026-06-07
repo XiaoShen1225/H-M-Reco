@@ -24,7 +24,8 @@ logger = get_logger(__name__)
 class FeatureBuilder(BaseEstimator, TransformerMixin):
     """为 (user, item) 对构建特征矩阵"""
 
-    def __init__(self, articles=None, customers=None, history=None, store_dir=None):
+    def __init__(self, articles=None, customers=None, history=None, store_dir=None,
+                 visual_sim_service=None, user_index=None):
         self.articles = articles
         self.customers = customers
         self.history = history
@@ -69,6 +70,11 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._recall_feature_names = [
             f"recall_channel_{ch}" for ch in _ch_names
         ] + ["recall_channel_rank_norm"]
+        # 视觉相似度特征
+        self._visual_sim = visual_sim_service
+        self._user_index = user_index  # UserIndex instance (get_items(str_uid) → np.array)
+        self._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"] \
+            if visual_sim_service is not None and user_index is not None else []
         # Feature Store: Parquet 文件路径（大型用户级表）
         self._fs_paths = {}
 
@@ -76,7 +82,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             self._precompute()
 
     @classmethod
-    def from_cache(cls, store_dir, articles=None, customers=None, history=None):
+    def from_cache(cls, store_dir, articles=None, customers=None, history=None,
+                   visual_sim_service=None, user_index=None):
         """从 Feature Store 加载预计算统计量，跳过 _precompute()（~122s → 0s）
 
         用法:
@@ -122,6 +129,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         obj._recall_feature_names = [
             f"recall_channel_{ch}" for ch in _ch_names
         ] + ["recall_channel_rank_norm"]
+        obj._visual_sim = visual_sim_service
+        obj._user_index = user_index
+        obj._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"] \
+            if visual_sim_service is not None and user_index is not None else []
         obj._fs_paths = {}
         obj._user_stats_cache = None
         obj._cust_age_median = 30
@@ -918,6 +929,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         ])
         names += sorted(["item_sales_temporal_decay", "price_log_deviation"])
         names += sorted(self._recall_feature_names)
+        if self._visual_feature_names:
+            names += sorted(self._visual_feature_names)
         names += sorted(["is_repurchase", "days_since_last_purchase_norm"])
         if self._cat_cols:
             names += sorted([f"user_bought_{c}" for c in self._cat_cols])
@@ -1360,6 +1373,40 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 [pl.lit(0).cast(pl.Int8).alias(f"recall_channel_{ch}") for ch in CHANNELS]
                 + [pl.lit(0.0).cast(pl.Float32).alias("recall_channel_rank_norm")]
             )
+
+        # ── 视觉相似度特征 ──
+        if self._visual_sim is not None and self._user_index is not None:
+            n_rows = pairs.height
+            vis_max = np.zeros(n_rows, dtype="float32")
+            vis_top3 = np.zeros(n_rows, dtype="float32")
+            vis_latest = np.zeros(n_rows, dtype="float32")
+
+            uid_col = pairs["customer_id"].to_list()
+            aid_col = pairs["article_id"].to_list()
+            from collections import defaultdict
+            uid_rows = defaultdict(list)
+            for i, (uid, aid) in enumerate(zip(uid_col, aid_col)):
+                uid_rows[uid].append((i, aid))
+            del uid_col, aid_col
+
+            for uid, rows in uid_rows.items():
+                purchased = self._user_index.get_items(uid)
+                if len(purchased) == 0:
+                    continue
+                cand_aids = [aid for _, aid in rows]
+                max_sim, top3_mean, latest_sim = self._visual_sim.user_sim_scores(
+                    purchased, cand_aids)
+                for j, (row_idx, _) in enumerate(rows):
+                    vis_max[row_idx] = max_sim[j]
+                    vis_top3[row_idx] = top3_mean[j]
+                    vis_latest[row_idx] = latest_sim[j]
+            del uid_rows
+
+            pairs = pairs.with_columns([
+                pl.Series("vis_sim_max", vis_max),
+                pl.Series("vis_sim_top3_mean", vis_top3),
+                pl.Series("vis_sim_latest", vis_latest),
+            ])
 
         # ── 复购特征 (Feature Store 按需加载) ──
         ref_date = self._ref_date

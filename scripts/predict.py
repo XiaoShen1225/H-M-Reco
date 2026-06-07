@@ -19,9 +19,10 @@ import numpy as np
 import polars as pl
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, RANDOM_SEED, TOP_K, ensure_output_dir,
+    VISUAL_BACKBONE,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.recall import MultiRecallFusion
+from hm_recommender.recall import MultiRecallFusion, UserIndex
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
@@ -65,6 +66,15 @@ def main():
 
     print("加载 Feature Store ...")
     feat_builder = FeatureBuilder.from_cache(feat_store_dir, a_clean, c_clean, h_clean)
+    # 注入视觉相似度服务（与训练时保持一致）
+    from hm_recommender.recall.visual_sim import get_visual_service
+    visual_svc = get_visual_service(
+        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
+    user_idx = UserIndex(h_clean)
+    feat_builder._visual_sim = visual_svc
+    feat_builder._user_index = user_idx
+    feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
+    feat_builder.feature_names_ = feat_builder._build_feature_names()
 
     print("加载召回缓存 + 构建 Fusion (lazy) ...")
     from hm_recommender.experiment import ChannelRegistry
