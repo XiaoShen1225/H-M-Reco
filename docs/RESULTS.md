@@ -44,6 +44,26 @@ item2vec/complement 微降 — 重排器对这些通道区分度有限。R@300 �
 
 > **注**: 融合 Recall 基于旧缓存(`recall_cands.parquet`)，通道重排后需 `run_recall.py` 重建融合缓存才能反映重排增益。
 
+### Optuna 调参: 重排后最优权重
+
+```
+命令: python scripts/tune_recall.py
+评估时间: 2026-06-09
+评估用户: 15,000 采样验证期买家
+策略: weighted_rrf, budget 全部 300
+```
+
+| 指标 | 旧权重 (v8) | 新权重 (v9) |
+|------|------------|------------|
+| R@100 | 0.1334 | **0.1440** (+1.06pp) |
+| R@300 | 0.2468 | **0.2686** (+2.18pp) |
+
+**v9 权重**: `rule=7 price_range=6 profile=4 repurchase=6 cooccurrence=9 item2vec=4 trending=10 complement=4`
+
+**变化**: cooccurrence 6→9 (重排后质量大幅提升), profile 6→4, price_range 8→6, complement 6→4, repurchase 7→6
+
+> **待办**: 将 v9 权重同步到 `experiment.py` `_CHANNEL_DEFS`
+
 ---
 
 ## 2026-06-08
