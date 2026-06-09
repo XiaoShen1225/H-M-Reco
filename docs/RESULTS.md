@@ -62,6 +62,24 @@ item2vec/complement 微降 — 重排器对这些通道区分度有限。R@300 �
 
 **变化**: cooccurrence 6→9 (重排后质量大幅提升), profile 6→4, price_range 8→6, complement 6→4, repurchase 7→6
 
+### MAP@12: 8 通道重排 + v9 融合
+
+```
+命令: python scripts/predict.py -n 20000
+评估时间: 2026-06-09
+评估用户: 20,000 采样验证期买家
+重排: apply_reranker.py 全通道重排
+权重: v9 (Optuna tuned)
+```
+
+**MAP@12: 0.0321**
+
+对比: 旧基线 0.0367 (v8 权重, 未重排, 5K×5 seed)。R@300 提升 (+2.18pp) 但 MAP@12 未同步增长 — 精排模型需用重排后候选重新训练。
+
+**v9 权重**: `rule=7 price_range=6 profile=4 repurchase=6 cooccurrence=9 item2vec=4 trending=10 complement=4`
+
+**变化**: cooccurrence 6→9 (重排后质量大幅提升), profile 6→4, price_range 8→6, complement 6→4, repurchase 7→6
+
 > **待办**: 将 v9 权重同步到 `experiment.py` `_CHANNEL_DEFS`
 
 ---
