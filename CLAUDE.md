@@ -39,14 +39,16 @@
 
 | 命令 | 功能 |
 |------|------|
+| `python scripts/run_recall.py` | 构建融合召回缓存 |
+| `python scripts/recall_channels/convert_user_id.py` | user_id Utf8→Int32 转换+映射 |
+| `python scripts/recall_channels/apply_reranker.py` | 通道内 LightGBM 重排 |
+| `python scripts/prepare_features.py` | 重建 Feature Store |
+| `python scripts/train.py` | 训练 LightGBM 排序模型 |
+| `python scripts/predict.py -n 5000` | 评估模式预测 |
+| `python scripts/predict.py --full` | Kaggle Submission 生成 |
 | `python scripts/eval_channels.py` | 逐通道 Recall@100/300 评估 |
 | `python scripts/validate.py -n 5000 -r 10` | MAP@12 采样验证 |
 | `python scripts/validate.py --full` | 全体验证期买家 MAP@12 |
-| `python scripts/train.py` | 训练 LightGBM 排序模型 |
-| `python scripts/run_recall.py` | 构建融合召回缓存 |
-| `python scripts/prepare_features.py` | 重建 Feature Store |
-| `python scripts/predict.py -n 5000` | 评估模式预测 |
-| `python scripts/predict.py --full` | Kaggle Submission 生成 |
 
 ## 域规范触发表
 
@@ -65,7 +67,7 @@
 > **R001 — 双缓存隔离**：eval 脚本 MUST 只读 `output/cache/`，full 脚本 MUST 只读 `output/cache_full/`。两者永不可交叉。交叉 → 数据泄漏 → 全部指标无效。
 > → 详见 `docs/rules/data-integrity.md`
 
-> **R002-R004**：eval 脚本禁止 `full=True`、cache_full 仅白名单脚本可用、通道变更后 MUST 重建缓存。
+> **R002-R004**：eval 脚本禁止 `full=True`、cache_full 仅白名单脚本可用（含 convert_user_id / apply_reranker）、通道变更后 MUST 重建缓存。
 > → 详见 `docs/rules/data-integrity.md`
 
 ### 性能
@@ -73,7 +75,7 @@
 > **R101 — 峰值内存 ≤ 12GB**：系统 16GB，`chunk_users=15000`。30000 OOM，5000 偏慢。
 > → 详见 `docs/rules/performance.md`
 
-> **R102-R108 — 7 条禁止模式**：大列 to_list()、字符串排序、全量 join 后分批、dict 存 137 万用户、list-of-tuples 构建 DF、累积 chunk 结果、字符串列 to_list() 传 Polars。
+> **R102-R111 — 8 条禁止模式 + 2 条推荐模式**：大列 to_list()、int32 user_id 统一、memmap+argsort 大数组排序、全量 join 后分批、dict 存 137 万用户、list-of-tuples 构建 DF、累积 chunk 结果、字符串列 to_list() 传 Polars。
 > → 详见 `docs/rules/performance.md`
 
 > **R109 — 热路径禁止 streaming=True**：Polars 1.41.2 哈希 join 非确定性。`features.py` 热路径已修复。`_precompute()` 不受影响。
@@ -104,7 +106,7 @@ assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','pri
 print('OK')
 "
 
-# 4. 缓存隔离检查
+# 4. 缓存隔离检查 (eval 脚本不得引用 cache_full; 白名单: predict/run_recall/train/prepare_features/convert_user_id/apply_reranker)
 grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
 # 必须返回空
 
