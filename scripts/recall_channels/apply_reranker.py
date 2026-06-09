@@ -19,8 +19,10 @@ from datetime import timedelta
 import polars as pl
 import numpy as np
 import pickle
+import threading
 
-BATCH_SIZE = 300_000
+BATCH_SIZE = 1_000_000
+SORT_LOCK = threading.Lock()  # 串行化多个通道的排序阶段，避免内存峰值叠加
 
 import argparse
 parser = argparse.ArgumentParser()
@@ -155,7 +157,24 @@ user_lookup = user_features.select([
     "top_types", "top_affinities",
 ])
 del user_features; gc.collect()
-print(f"  user_lookup: {user_lookup.height:,} 行")
+
+# ── 加载全局 user_id 映射 (convert_user_id.py 产出) ──
+MAP_PARQUET = os.path.join(CHANNEL_CACHE, "user_id_map.parquet")
+if not os.path.exists(MAP_PARQUET):
+    print("错误: 未找到 user_id_map.parquet，请先运行 convert_user_id.py")
+    sys.exit(1)
+uid_map_df = pl.read_parquet(MAP_PARQUET)
+
+# user_lookup 改用 int32 主键
+_user_cols = ["user_int"] + [c for c in user_lookup.columns if c != "customer_id"]
+user_lookup = (
+    user_lookup
+    .join(uid_map_df, left_on="customer_id", right_on="user_id")
+    .select(_user_cols)
+    .rename({"user_int": "customer_id"})
+)
+del uid_map_df; gc.collect()
+print(f"  user_lookup: {user_lookup.height:,} 行 (int32 key)")
 print(f"  准备完成 ({time.time()-t0:.0f}s)")
 
 # ═══════════════════════════════════════════════
@@ -181,36 +200,42 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
 
     t0 = time.time()
 
-    # ── 规则 #9: 用 categorical 获取 int uid ──
-    df_meta = pl.read_parquet(parquet_path).select(["user_id", "article_id"])
-    uid_cat = df_meta["user_id"].cast(pl.Categorical)
-    cat_to_str = dict(zip(
-        uid_cat.to_physical().unique(maintain_order=True).to_list(),
-        uid_cat.cat.get_categories(),
-    ))
-    n_total = df_meta.height
-    n_users = len(cat_to_str)
-
-    uid_ints = uid_cat.to_physical().to_numpy().astype(np.int32)
-    aids_all = df_meta["article_id"].to_numpy().astype(np.int32)
-    del df_meta, uid_cat; gc.collect()
-
     lazy = pl.scan_parquet(parquet_path)
+    n_total = lazy.select(pl.len()).collect().item()
 
-    # ── 规则 #11: lazy scan + slice → 分批 join + 特征 + 预测 ──
-    # 断点续传: scores 用 memmap 落盘，每 batch 保存 checkpoint
+    # memmap 中间结果，避免内存中保留完整 uid/aid 数组
+    uids_path = parquet_path.replace(".parquet", "_uids.dat")
+    aids_path = parquet_path.replace(".parquet", "_aids.dat")
+    # 断点续传: scores + uids + aids 用 memmap 落盘，每 batch 保存 checkpoint
     ckpt_path = parquet_path.replace(".parquet", "_scores.dat")
     ckpt_batch_path = parquet_path.replace(".parquet", "_ckpt.txt")
     n_batches = (n_total + batch_size - 1) // batch_size
 
     start_batch = 0
     if os.path.exists(ckpt_path) and os.path.exists(ckpt_batch_path):
-        with open(ckpt_batch_path) as f:
-            start_batch = int(f.read().strip()) + 1
-        all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='r+', shape=(n_total,))
-        print(f"  [{ch}] 断点续传: batch {start_batch+1}/{n_batches}")
+        try:
+            with open(ckpt_batch_path) as f2:
+                raw = f2.read().strip()
+            start_batch = int(raw) + 1 if raw else 0
+        except (ValueError, OSError):
+            start_batch = 0
+        if start_batch > 0:
+            all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='r+', shape=(n_total,))
+            uid_ints = np.memmap(uids_path, dtype=np.int32, mode='r+', shape=(n_total,))
+            aids_all = np.memmap(aids_path, dtype=np.int32, mode='r+', shape=(n_total,))
+            print(f"  [{ch}] 断点续传: batch {start_batch+1}/{n_batches}")
+        else:
+            # 检查点损坏，重新开始
+            for p in [ckpt_path, ckpt_batch_path, uids_path, aids_path]:
+                if os.path.exists(p):
+                    os.remove(p)
+            all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='w+', shape=(n_total,))
+            uid_ints = np.memmap(uids_path, dtype=np.int32, mode='w+', shape=(n_total,))
+            aids_all = np.memmap(aids_path, dtype=np.int32, mode='w+', shape=(n_total,))
     else:
         all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='w+', shape=(n_total,))
+        uid_ints = np.memmap(uids_path, dtype=np.int32, mode='w+', shape=(n_total,))
+        aids_all = np.memmap(aids_path, dtype=np.int32, mode='w+', shape=(n_total,))
 
     for b in range(start_batch, n_batches):
         start = b * batch_size
@@ -218,9 +243,13 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
 
         batch = lazy.slice(start, end - start).collect()
         batch = batch.with_columns([
-            pl.col("user_id").cast(pl.Utf8),
+            pl.col("user_id").cast(pl.Int32),
             pl.col("article_id").cast(pl.Int64),
         ])
+
+        # 填充 memmap（在 join 前，避免 join 后列膨胀影响性能）
+        uid_ints[start:end] = batch["user_id"].to_numpy().astype(np.int32)
+        aids_all[start:end] = batch["article_id"].to_numpy().astype(np.int32)
 
         batch = (batch
             .join(item_lookup, on="article_id", how="left")
@@ -303,47 +332,53 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
 
         del batch, feats; gc.collect()
 
-    # ── 规则 #9 + #10: int uid + numpy lexsort ──
-    sort_idx = np.lexsort((aids_all, -all_scores.astype(np.float64), uid_ints))
-    sorted_uid_ints = uid_ints[sort_idx]
-    sorted_aids = aids_all[sort_idx]
-    del uid_ints, aids_all, sort_idx; gc.collect()
+    # ── 排序: argsort uid → 分组 → 组内排 → 算 rank → 直写 parquet ──
+    with SORT_LOCK:
+        sort_idx = np.argsort(uid_ints, kind='stable')
+        uid_sorted = uid_ints[sort_idx]
+        score_sorted = all_scores[sort_idx]
+        aid_sorted = aids_all[sort_idx]
+        del uid_ints, aids_all, all_scores, sort_idx; gc.collect()
 
-    new_ranks = np.empty(n_total, dtype=np.int32)
-    run_start = 0
-    for i in range(1, n_total + 1):
-        if i == n_total or sorted_uid_ints[i] != sorted_uid_ints[run_start]:
-            new_ranks[run_start:i] = np.arange(0, i - run_start, dtype=np.int32)
-            run_start = i
+        new_ranks = np.empty(n_total, dtype=np.int32)
+        boundaries = np.concatenate([
+            [0],
+            np.where(np.diff(uid_sorted) != 0)[0] + 1,
+            [n_total],
+        ])
+        for b in range(len(boundaries) - 1):
+            start = boundaries[b]
+            end = boundaries[b + 1]
+            sub_idx = np.lexsort((aid_sorted[start:end], -score_sorted[start:end]))
+            uid_sorted[start:end] = uid_sorted[start:end][sub_idx]
+            aid_sorted[start:end] = aid_sorted[start:end][sub_idx]
+            new_ranks[start:end] = np.arange(0, end - start, dtype=np.int32)
 
-    sorted_uids = [cat_to_str[i] for i in sorted_uid_ints]
-    del sorted_uid_ints
+        del score_sorted, boundaries; gc.collect()
 
-    # ── 写回 ──
-    backup_path = parquet_path.replace(".parquet", "_orig.parquet")
-    if not os.path.exists(backup_path):
-        os.rename(parquet_path, backup_path)
+        backup_path = parquet_path.replace(".parquet", "_orig.parquet")
+        if not os.path.exists(backup_path):
+            os.rename(parquet_path, backup_path)
 
-    out_df = pl.DataFrame({
-        "user_id": sorted_uids,
-        "article_id": sorted_aids,
-        "rank": new_ranks,
-    }).with_columns([
-        pl.col("article_id").cast(pl.Int32),
-        pl.col("rank").cast(pl.Int32),
-    ])
-    out_df.write_parquet(parquet_path, compression="zstd")
+        out_df = pl.DataFrame({
+            "user_id": uid_sorted,
+            "article_id": aid_sorted,
+            "rank": new_ranks,
+        }).with_columns([
+            pl.col("user_id").cast(pl.Int32),
+            pl.col("article_id").cast(pl.Int32),
+            pl.col("rank").cast(pl.Int32),
+        ])
+        out_df.write_parquet(parquet_path, compression="zstd")
+        del out_df, uid_sorted, aid_sorted, new_ranks; gc.collect()
 
     # 清理断点文件
-    for p in [ckpt_path, ckpt_batch_path]:
+    for p in [ckpt_path, ckpt_batch_path, uids_path, aids_path]:
         if os.path.exists(p):
             os.remove(p)
 
-    del out_df, all_scores, sorted_uids, sorted_aids, new_ranks
-    gc.collect()
-
     elapsed = time.time() - t0
-    return ch, f"{n_total:,} 行, {n_users:,} 用户 | {elapsed:.0f}s"
+    return ch, f"{n_total:,} 行 | {elapsed:.0f}s"
 
 
 default_us = {

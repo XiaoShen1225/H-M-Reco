@@ -115,11 +115,11 @@ class TrainingSampleBuilder:
                 neg_uids, neg_aids = [], []
 
                 for uid in chunk:
-                    uid_str = str(uid)
-                    cands = cands_dict.get(uid_str)
+                    uid_int = int(uid)
+                    cands = cands_dict.get(uid_int)
                     if not cands:
                         continue
-                    true_items = gt[uid_str]
+                    true_items = gt.get(str(uid), gt.get(uid_int, set()))
                     true_set = set(true_items)
                     cands_set = set(cands)
 
@@ -131,7 +131,7 @@ class TrainingSampleBuilder:
                         n_pos = 1
                         total_safeguard += 1
 
-                    pos_uids.extend([uid_str] * n_pos)
+                    pos_uids.extend([uid_int] * n_pos)
                     pos_aids.extend(pos_found)
 
                     neg_pool = [c for c in cands if c not in true_set]
@@ -140,7 +140,7 @@ class TrainingSampleBuilder:
 
                     if n_neg > 0 and neg_pool:
                         sampled = rng.choice(neg_pool, size=n_neg, replace=False)
-                        neg_uids.extend([uid_str] * n_neg)
+                        neg_uids.extend([uid_int] * n_neg)
                         neg_aids.extend(sampled.tolist())
 
                 del cands_dict

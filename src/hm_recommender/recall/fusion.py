@@ -209,7 +209,7 @@ class MultiRecallFusion:
             return {}
         return self._last_recall_meta.get(str(user_id)) or {}
 
-    def get_all_recall_meta(self, user_ids: list[str] | None = None) -> dict[str, dict]:
+    def get_all_recall_meta(self, user_ids: list[int] | None = None) -> dict[int, dict]:
         if not self._track_meta:
             return {}
         if user_ids is not None:
@@ -258,7 +258,7 @@ class MultiRecallFusion:
                     })
             meta_df = pl.DataFrame(meta_rows)
         else:
-            meta_df = pl.DataFrame(schema={"customer_id": pl.Utf8, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32})
+            meta_df = pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32})
         meta_path = os.path.join(cache_dir, "recall_meta.parquet")
         meta_df.write_parquet(meta_path)
 
@@ -266,20 +266,20 @@ class MultiRecallFusion:
         return cands_dict, recall_meta
 
     @staticmethod
-    def load_recall_cache(cache_dir: str) -> tuple[dict[str, list[int]], dict[str, dict]]:
+    def load_recall_cache(cache_dir: str) -> tuple[dict[int, list[int]], dict[int, dict]]:
         """从 parquet 加载召回缓存 → (cands_dict, recall_meta)"""
         import os
         cands_path = os.path.join(cache_dir, "recall_cands.parquet")
         meta_path = os.path.join(cache_dir, "recall_meta.parquet")
 
         cands_df = pl.read_parquet(cands_path)
-        cands_dict = {row["customer_id"]: list(row["article_ids"])
+        cands_dict = {int(row["customer_id"]): list(row["article_ids"])
                       for row in cands_df.iter_rows(named=True)}
 
         meta_df = pl.read_parquet(meta_path)
-        recall_meta: dict[str, dict] = {}
+        recall_meta: dict[int, dict] = {}
         for row in meta_df.iter_rows(named=True):
-            uid = row["customer_id"]
+            uid = int(row["customer_id"])
             if uid not in recall_meta:
                 recall_meta[uid] = {}
             recall_meta[uid][row["article_id"]] = {
@@ -306,7 +306,7 @@ class MultiRecallFusion:
         return pl.scan_parquet(cands_path), pl.scan_parquet(meta_path)
 
     def recall_channels_separately(self, user_ids: list, parallel: bool = True
-                                   ) -> dict[str, dict[str, list[int]]]:
+                                   ) -> dict[str, dict[int, list[int]]]:
         """逐通道召回（不融合），返回 {ch_name: {uid: [item_ids]}}。
 
         parallel=True 时用 ThreadPoolExecutor 并行扫描各通道 parquet。
@@ -325,7 +325,7 @@ class MultiRecallFusion:
                 for uid in user_ids:
                     cands = ch.recall_one(uid, k=budget)
                     if cands:
-                        batch[str(uid)] = cands
+                        batch[int(uid)] = cands
                 return name, batch
 
             channel_results = {}
@@ -348,16 +348,17 @@ class MultiRecallFusion:
             for uid in user_ids:
                 cands = ch.recall_one(uid, k=budget)
                 if cands:
-                    batch[str(uid)] = cands
+                    batch[int(uid)] = cands
             channel_results[name] = batch
         return channel_results
 
     def fuse_channel_results(self, channel_results: dict, user_ids: list,
                              limit: int | None = None
-                             ) -> dict[str, list[int]]:
+                             ) -> dict[int, list[int]]:
         """融合已重排的逐通道结果 → {uid: [merged_item_ids]}。
 
         channel_results: {ch_name: {uid: [item_ids]}}，item 已按重排分数排序。
+        uid 键均为 int32。
         """
         if limit is None:
             limit = RECALL_CANDIDATE_LIMIT
@@ -366,13 +367,13 @@ class MultiRecallFusion:
         report_every = max(1, n // 10)
 
         for i, uid in enumerate(user_ids):
-            uid_str = str(uid)
+            uid_int = int(uid)
             channels = {}
             for name in self.channels:
                 if name not in channel_results:
                     continue
                 stored = channel_results[name]
-                channels[name] = stored.get(uid_str, [])
+                channels[name] = stored.get(uid_int, [])
 
             merged, meta = self._union_merge(channels, limit)
 
@@ -384,9 +385,9 @@ class MultiRecallFusion:
                     merged.extend(_random.sample(cold_pool, n_fill))
 
             if merged:
-                result[uid_str] = merged
+                result[uid_int] = merged
                 if self._track_meta:
-                    self._last_recall_meta[uid_str] = meta
+                    self._last_recall_meta[uid_int] = meta
 
             if (i + 1) % report_every == 0:
                 logger.info(f"  fuse: {i + 1:,}/{n:,} ({len(result)} with candidates)")
@@ -394,7 +395,7 @@ class MultiRecallFusion:
         return result
 
     def recall_many(self, user_ids: list, limit: int = RECALL_CANDIDATE_LIMIT,
-                    parallel: bool = True) -> dict[str, list[int]]:
+                    parallel: bool = True) -> dict[int, list[int]]:
         """批量多路召回 — Union + dedup（动态适配所有已注入通道）。
 
         内部调用 recall_channels_separately + fuse_channel_results。
@@ -448,24 +449,25 @@ class CachedChannel:
     """从 parquet 缓存加载的召回通道（只读），兼容 recall_many(uids, k) 接口
 
     使用 LazyFrame 扫表 + 按需 collect，避免预加载全量 parquet（单通道 ~23 GB → ~0 预加载）。
+    user_id 已转为 int32，所有接口统一使用 int 键。
     """
 
     def __init__(self, name: str, cache_path: str):
         self.name = name
         self._path = cache_path
         self._lazy_df = pl.scan_parquet(cache_path)
-        self._cache = LRUCache[str, list[int]](capacity=50000)
+        self._cache = LRUCache[int, list[int]](capacity=50000)
 
-    def recall_many(self, user_ids: list, k: int = 300) -> dict[str, list[int]]:
+    def recall_many(self, user_ids: list, k: int = 300) -> dict[int, list[int]]:
         result = {}
         uncached = []
         for uid in user_ids:
-            uid_str = str(uid)
-            cached = self._cache.get(uid_str)
+            uid_int = int(uid)
+            cached = self._cache.get(uid_int)
             if cached is not None:
-                result[uid_str] = cached[:k]
+                result[uid_int] = cached[:k]
             else:
-                uncached.append(uid_str)
+                uncached.append(uid_int)
 
         if uncached:
             uncached_set = set(uncached)
@@ -479,10 +481,10 @@ class CachedChannel:
             )
             found = set()
             for row in grouped.iter_rows(named=True):
-                uid = str(row["user_id"])
+                uid = int(row["user_id"])
                 aids = [int(a) for a in row["article_id"]]
                 result[uid] = aids[:k]
-                self._cache.put(uid, aids)  # 缓存完整列表，retrieval 时按 k 切片
+                self._cache.put(uid, aids)
                 found.add(uid)
             for uid in uncached:
                 if uid not in found:
@@ -492,7 +494,7 @@ class CachedChannel:
 
     def recall_one(self, user_id, k: int = 300) -> list[int]:
         results = self.recall_many([user_id], k=k)
-        return results.get(str(user_id), [])
+        return results.get(int(user_id), [])
 
 
 def get_popular_items(history, top_n=100):

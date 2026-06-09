@@ -460,8 +460,8 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         user_top12 = {}
         for (uid,), grp in valid_scored.group_by("customer_id"):
             top = grp.sort("_score", descending=True)["article_id"].head(12).to_list()
-            user_top12[str(uid)] = [int(a) for a in top]
-        valid_gt = {u: gt[u] for u in user_top12 if u in gt}
+            user_top12[int(uid)] = [int(a) for a in top]
+        valid_gt = {u: gt.get(str(u), gt.get(u, set())) for u in user_top12 if str(u) in gt or u in gt}
         fold_map12 = round(mapk(valid_gt, user_top12, k=12), 4)
 
         fold_ndcg = eval_info.get("valid_ndcg", eval_info.get("valid_map", 0.0))
