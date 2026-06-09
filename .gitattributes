@@ -1,0 +1,5 @@
+*.txt text eol=lf
+output/lgb_model.txt -text
+output/lgb_model_baseline_20260606.txt -text
+output/*.onnx -text binary
+output/*.pkl -text binary

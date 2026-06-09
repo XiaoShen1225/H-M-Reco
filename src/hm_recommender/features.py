@@ -50,6 +50,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._cust_profile_df = None
         # 用户-品类交互
         self._user_cat_df = None
+        self._user_cat_flat_df = None  # 展平后 (customer_id, cat_col, cat_value, cnt)
         self._cat_cols = []
         # 季节特征
         self._item_season_df = None
@@ -115,6 +116,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         obj._article_code_df = None
         obj._cust_profile_df = None
         obj._user_cat_df = None
+        obj._user_cat_flat_df = None
         obj._cat_cols = []
         obj._item_season_df = None
         obj._user_season_df = None
@@ -572,6 +574,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
 
         # ── 用户-品类交互历史 ──
         self._user_cat_df = None
+        self._user_cat_flat_df = None
         self._cat_cols = []
         if self.articles is not None and "product_type_name" in self.articles.columns:
             for c in ["product_type_name", "department_no", "index_group_name",
@@ -1012,6 +1015,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._user_season_df = None
         self._user_season_div_df = None
         self._user_cat_df = None
+        self._user_cat_flat_df = None
 
     # ── sklearn 接口 ──────────────────────────────────────
 
@@ -1283,61 +1287,91 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         # ── 物化: 单次 collect 替代 ~15 次中间操作（禁止 streaming: Polars 1.41 哈希 join 非确定性）──
         pairs = pairs_lazy.collect()
 
-        # ── 用户-品类交互特征 ──
-        user_cat_batch = self._get_user_table("user_cat", batch_user_ids)
-        if user_cat_batch is not None and self._cat_cols:
-            pairs = pairs.join(user_cat_batch, on="customer_id", how="left")
+        # ── 用户-品类交互特征 (hash join 加速: 展平表替代 list.contains + explode) ──
+        if self._user_cat_flat_df is not None and self._cat_cols:
+            # 快速路径: 用展平的 (customer_id, cat_col, cat_value, cnt) 做 hash join
             if self._article_attr_df is not None:
                 art_cat_subset = self._article_attr_df.select(
                     ["article_id"] + [c for c in self._cat_cols if c in self._article_attr_df.columns]
                 )
                 pairs = pairs.join(art_cat_subset, on="article_id", how="left")
-                for cat in self._cat_cols:
-                    list_col = f"_user_cats_{cat}"
-                    cnt_col = f"_user_catcnt_{cat}"
-                    if list_col in pairs.columns and cat in pairs.columns:
-                        pairs = pairs.with_columns(
-                            pl.col(list_col).list.contains(pl.col(cat))
-                              .cast(pl.Int32).fill_null(0)
-                              .alias(f"user_bought_{cat}")
-                        )
-                    # 品类购买次数: explode value_counts → join on (customer_id, cat_val)
-                    if cnt_col in pairs.columns and cat in pairs.columns:
-                        # explode struct list to flat table: customer_id | __cv | __cnt
-                        exploded = (
-                            pairs.select(["customer_id", cnt_col])
-                            .explode(cnt_col)
-                            .with_columns([
-                                pl.col(cnt_col).struct.field(cat).cast(pl.Utf8).alias("__cv"),
-                                pl.col(cnt_col).struct.field("count").alias("__cnt"),
+            for cat in self._cat_cols:
+                if cat not in pairs.columns:
+                    pairs = pairs.with_columns([
+                        pl.lit(0).cast(pl.Int32).alias(f"user_bought_{cat}"),
+                        pl.lit(0).cast(pl.Int32).alias(f"user_{cat}_count"),
+                        pl.lit(0.0).cast(pl.Float32).alias(f"user_{cat}_share"),
+                    ])
+                    continue
+                cat_flat = self._user_cat_flat_df.filter(pl.col("cat_col") == cat)
+                pairs = pairs.with_columns(pl.col(cat).cast(pl.Utf8).alias("__cv"))
+                pairs = pairs.join(
+                    cat_flat.select(["customer_id", pl.col("cat_value").alias("__cv"), "cnt"]),
+                    on=["customer_id", "__cv"], how="left"
+                )
+                pairs = pairs.with_columns([
+                    pl.col("cnt").is_not_null().cast(pl.Int32).alias(f"user_bought_{cat}"),
+                    pl.col("cnt").fill_null(0).cast(pl.Int32).alias(f"user_{cat}_count"),
+                    (pl.col("cnt").fill_null(0).cast(pl.Float32)
+                     / pl.col("user_item_count").fill_null(1)).alias(f"user_{cat}_share"),
+                ])
+                pairs = pairs.drop(["__cv", "cnt"])
+            # 清理临时列
+            drop_cols = [c for c in self._cat_cols if c in pairs.columns]
+            pairs = pairs.drop([c for c in drop_cols if c in pairs.columns])
+        else:
+            # 慢速回退: list.contains + explode (兼容无 user_cat_flat 的旧 FeatureStore)
+            user_cat_batch = self._get_user_table("user_cat", batch_user_ids)
+            if user_cat_batch is not None and self._cat_cols:
+                pairs = pairs.join(user_cat_batch, on="customer_id", how="left")
+                if self._article_attr_df is not None:
+                    art_cat_subset = self._article_attr_df.select(
+                        ["article_id"] + [c for c in self._cat_cols if c in self._article_attr_df.columns]
+                    )
+                    pairs = pairs.join(art_cat_subset, on="article_id", how="left")
+                    for cat in self._cat_cols:
+                        list_col = f"_user_cats_{cat}"
+                        cnt_col = f"_user_catcnt_{cat}"
+                        if list_col in pairs.columns and cat in pairs.columns:
+                            pairs = pairs.with_columns(
+                                pl.col(list_col).list.contains(pl.col(cat))
+                                  .cast(pl.Int32).fill_null(0)
+                                  .alias(f"user_bought_{cat}")
+                            )
+                        if cnt_col in pairs.columns and cat in pairs.columns:
+                            exploded = (
+                                pairs.select(["customer_id", cnt_col])
+                                .explode(cnt_col)
+                                .with_columns([
+                                    pl.col(cnt_col).struct.field(cat).cast(pl.Utf8).alias("__cv"),
+                                    pl.col(cnt_col).struct.field("count").alias("__cnt"),
+                                ])
+                                .drop(cnt_col)
+                                .unique(subset=["customer_id", "__cv"])
+                            )
+                            pairs = pairs.with_columns(
+                                pl.col(cat).cast(pl.Utf8).alias("__cv")
+                            ).join(exploded, on=["customer_id", "__cv"], how="left")
+                            pairs = pairs.with_columns([
+                                pl.col("__cnt").fill_null(0).cast(pl.Int32)
+                                  .alias(f"user_{cat}_count"),
+                                (pl.col("__cnt").fill_null(0).cast(pl.Float32)
+                                 / pl.col("user_item_count").fill_null(1).cast(pl.Float32))
+                                  .alias(f"user_{cat}_share"),
                             ])
-                            .drop(cnt_col)
-                            .unique(subset=["customer_id", "__cv"])
-                        )
-                        cat_key = pl.col(cat).cast(pl.Utf8).alias("__cv")
-                        pairs = pairs.with_columns(cat_key).join(
-                            exploded, on=["customer_id", "__cv"], how="left"
-                        )
-                        pairs = pairs.with_columns([
-                            pl.col("__cnt").fill_null(0).cast(pl.Int32)
-                              .alias(f"user_{cat}_count"),
-                            (pl.col("__cnt").fill_null(0).cast(pl.Float32)
-                             / pl.col("user_item_count").fill_null(1).cast(pl.Float32))
-                              .alias(f"user_{cat}_share"),
-                        ])
-                        # 清理: 移除 __cv, __cnt 及 join 可能产生的 _right 后缀列
-                        drop_now = ["__cv", "__cnt"]
-                        for c in pairs.columns:
-                            if c.endswith("_right"):
-                                drop_now.append(c)
-                        pairs = pairs.drop([c for c in drop_now if c in pairs.columns])
-                        del exploded
-                # 清理临时列
-                drop_cols = [c for c in self._cat_cols if c in pairs.columns]
-                drop_cols += [f"_user_cats_{c}" for c in self._cat_cols if f"_user_cats_{c}" in pairs.columns]
-                drop_cols += [f"_user_catcnt_{c}" for c in self._cat_cols if f"_user_catcnt_{c}" in pairs.columns]
-                pairs = pairs.drop([c for c in drop_cols if c in pairs.columns])
-        del user_cat_batch
+                            drop_now = ["__cv", "__cnt"]
+                            for c in pairs.columns:
+                                if c.endswith("_right"):
+                                    drop_now.append(c)
+                            pairs = pairs.drop([c for c in drop_now if c in pairs.columns])
+                            del exploded
+                    drop_cols = [c for c in self._cat_cols if c in pairs.columns]
+                    drop_cols += [f"_user_cats_{c}" for c in self._cat_cols
+                                  if f"_user_cats_{c}" in pairs.columns]
+                    drop_cols += [f"_user_catcnt_{c}" for c in self._cat_cols
+                                  if f"_user_catcnt_{c}" in pairs.columns]
+                    pairs = pairs.drop([c for c in drop_cols if c in pairs.columns])
+            del user_cat_batch
 
         # ── 召回通道来源特征 ──
         from .experiment import ChannelRegistry
@@ -1472,16 +1506,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _write(self._article_price_df, "article_price.parquet")
         _write(self._user_price_df, "user_price.parquet")
 
-        if self._article_attr_map:
-            first_col = list(self._article_attr_map.keys())[0]
-            aids = sorted(self._article_attr_map[first_col].keys())
-            col_data = {"article_id": aids}
-            for col, val_map in self._article_attr_map.items():
-                if col == "keyword_density":
-                    col_data[col] = [float(val_map.get(aid, 0.0)) for aid in aids]
-                else:
-                    col_data[col] = [str(val_map.get(aid, "")) for aid in aids]
-            _write(pl.DataFrame(col_data), "article_attrs.parquet")
+        if self._article_attr_df is not None and len(self._article_attr_df):
+            _write(self._article_attr_df, "article_attrs.parquet")
 
         # 保存大型 lookup dicts 为 parquet（避免 pickle 膨胀）
         at_lookups = getattr(self, "_article_type_lookups", {})
@@ -1511,6 +1537,27 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _write(self._user_season_df, "user_season.parquet")
         _write(self._user_season_div_df, "user_season_div.parquet")
         _write(self._user_cat_df, "user_cat.parquet")
+
+        # 展平 user_cat → (customer_id, cat_col, cat_value, cnt) 供 hash join 加速
+        if self._user_cat_df is not None and self._cat_cols:
+            flat_parts = []
+            for cat in self._cat_cols:
+                cnt_col = f"_user_catcnt_{cat}"
+                if cnt_col in self._user_cat_df.columns:
+                    flat = (self._user_cat_df
+                        .select(["customer_id", cnt_col])
+                        .explode(cnt_col)
+                        .with_columns([
+                            pl.col(cnt_col).struct.field(cat).cast(pl.Utf8).alias("cv"),
+                            pl.col(cnt_col).struct.field("count").cast(pl.Int32).alias("cnt"),
+                        ])
+                        .drop(cnt_col)
+                        .with_columns(pl.lit(cat).alias("cat_col"))
+                        .select(["customer_id", "cat_col", pl.col("cv").alias("cat_value"), "cnt"])
+                    )
+                    flat_parts.append(flat)
+            self._user_cat_flat_df = pl.concat(flat_parts)
+            _write(self._user_cat_flat_df, "user_cat_flat.parquet")
 
         misc = {
             "type_code_map": self._type_code_map,
@@ -1627,6 +1674,11 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         # 加载季节 + 交互 DataFrames
         user_cat_path = os.path.join(store_dir, "user_cat.parquet")
         self._user_cat_df = pl.read_parquet(user_cat_path) if os.path.exists(user_cat_path) else None
+        # 展平后的品类表 (hash join 加速), 不存在时回退到旧 list.contains 路径
+        user_cat_flat_path = os.path.join(store_dir, "user_cat_flat.parquet")
+        self._user_cat_flat_df = (
+            pl.read_parquet(user_cat_flat_path) if os.path.exists(user_cat_flat_path) else None
+        )
         iseason_path = os.path.join(store_dir, "item_season.parquet")
         useason_path = os.path.join(store_dir, "user_season.parquet")
         useason_div_path = os.path.join(store_dir, "user_season_div.parquet")

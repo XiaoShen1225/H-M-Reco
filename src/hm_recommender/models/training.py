@@ -161,6 +161,9 @@ class TrainingSampleBuilder:
                 })
                 del pos_uids, pos_aids, neg_uids, neg_aids
 
+                # 打乱样本顺序，避免 pos→neg 固定排列影响训练
+                samples = samples.sample(fraction=1.0, shuffle=True, seed=RANDOM_SEED + chunk_start)
+
                 features = self.feat_builder.build_pair_features(
                     samples.select(["customer_id", "article_id"]), recall_meta=recall_meta)
                 result_chunk = samples.hstack(features)
