@@ -197,10 +197,21 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
     lazy = pl.scan_parquet(parquet_path)
 
     # ── 规则 #11: lazy scan + slice → 分批 join + 特征 + 预测 ──
-    all_scores = np.empty(n_total, dtype=np.float32)
+    # 断点续传: scores 用 memmap 落盘，每 batch 保存 checkpoint
+    ckpt_path = parquet_path.replace(".parquet", "_scores.dat")
+    ckpt_batch_path = parquet_path.replace(".parquet", "_ckpt.txt")
     n_batches = (n_total + batch_size - 1) // batch_size
 
-    for b in range(n_batches):
+    start_batch = 0
+    if os.path.exists(ckpt_path) and os.path.exists(ckpt_batch_path):
+        with open(ckpt_batch_path) as f:
+            start_batch = int(f.read().strip()) + 1
+        all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='r+', shape=(n_total,))
+        print(f"  [{ch}] 断点续传: batch {start_batch+1}/{n_batches}")
+    else:
+        all_scores = np.memmap(ckpt_path, dtype=np.float32, mode='w+', shape=(n_total,))
+
+    for b in range(start_batch, n_batches):
         start = b * batch_size
         end = min(start + batch_size, n_total)
 
@@ -285,6 +296,9 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
             feats[i, 18] = trend_ratio[i] * feats[i, 10]
 
         all_scores[start:end] = model.predict_proba(feats)[:, 1]
+        all_scores.flush()
+        with open(ckpt_batch_path, 'w') as f:
+            f.write(str(b))
 
         del batch, feats; gc.collect()
 
@@ -318,6 +332,11 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
         pl.col("rank").cast(pl.Int32),
     ])
     out_df.write_parquet(parquet_path, compression="zstd")
+
+    # 清理断点文件
+    for p in [ckpt_path, ckpt_batch_path]:
+        if os.path.exists(p):
+            os.remove(p)
 
     del out_df, all_scores, sorted_uids, sorted_aids, new_ranks
     gc.collect()
