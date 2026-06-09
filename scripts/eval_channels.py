@@ -26,10 +26,15 @@ gt_users = list(gt.keys())
 del trans, v; gc.collect()
 print(f"  GT users: {len(gt_users):,}")
 
+from hm_recommender.experiment import ChannelRegistry
+enabled = set(ChannelRegistry().enabled_names())
+
 for f in sorted(os.listdir(cache_dir)):
     if not f.endswith(".parquet"):
         continue
     ch = f.replace(".parquet", "")
+    if ch not in enabled:
+        continue
     print(f"\n[{ch}] ...")
     cc = CachedChannel(ch, os.path.join(cache_dir, f))
     cands = cc.recall_many(gt_users, k=300)
