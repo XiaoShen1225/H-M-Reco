@@ -16,12 +16,11 @@ from hm_recommender.recall.fusion import MultiRecallFusion, CachedChannel
 from hm_recommender.evaluation import ground_truth_from_transactions, recall_at_k
 from hm_recommender.data.loader import load_data
 from hm_recommender.data import TransactionCleaner
+from hm_recommender.experiment import ChannelRegistry
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-CHANNEL_NAMES = ["rule", "price_range", "profile",
-                 "repurchase", "cooccurrence", "item2vec",
-                 "trending", "complement"]
+CHANNEL_NAMES = ChannelRegistry().enabled_names()
 TOTAL_BUDGET = RECALL_CACHE_K  # 300
 FUSION_STRATEGY = "weighted_rrf"
 N_TRIALS = 100

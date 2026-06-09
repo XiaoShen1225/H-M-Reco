@@ -19,7 +19,6 @@ logger = get_logger(__name__)
 _CHANNEL_ATTR_MAP = {
     "rule": "rule_gen",
     "price_range": "price_range_gen",
-    "svd": "svd_gen",
     "profile": "profile_gen",
     "repurchase": "repurchase_gen",
 }
@@ -33,7 +32,7 @@ class MultiRecallFusion:
     """
 
     _DEFAULT_BUDGETS = {
-        "rule": 40, "price_range": 55, "svd": 45,
+        "rule": 40, "price_range": 55,
         "profile": 35, "repurchase": 5, "cooccurrence": 55,
     }
 
@@ -109,7 +108,8 @@ class MultiRecallFusion:
             recall_meta = {}
             for global_rank, (item_id, info) in enumerate(items[:limit]):
                 recall_meta[item_id] = {
-                    "channel": info["best_ch"], "rank": global_rank}
+                    "channel": info["best_ch"], "rank": global_rank,
+                    "channel_rank": info["best_rank"]}
 
         return result, recall_meta
 
@@ -141,7 +141,8 @@ class MultiRecallFusion:
             recall_meta = {}
             for global_rank, (item_id, info) in enumerate(items[:limit]):
                 recall_meta[item_id] = {
-                    "channel": info["best_ch"], "rank": global_rank}
+                    "channel": info["best_ch"], "rank": global_rank,
+                    "channel_rank": info["best_rank"]}
 
         return result, recall_meta
 
@@ -173,7 +174,8 @@ class MultiRecallFusion:
             recall_meta = {}
             for global_rank, (item_id, info) in enumerate(items[:limit]):
                 recall_meta[item_id] = {
-                    "channel": info["best_ch"], "rank": global_rank}
+                    "channel": info["best_ch"], "rank": global_rank,
+                    "channel_rank": info["best_rank"]}
 
         return result, recall_meta
 
@@ -252,10 +254,11 @@ class MultiRecallFusion:
                         "article_id": int(aid),
                         "channel": info.get("channel", ""),
                         "rank": info.get("rank", 0),
+                        "channel_rank": info.get("channel_rank", info.get("rank", 0)),
                     })
             meta_df = pl.DataFrame(meta_rows)
         else:
-            meta_df = pl.DataFrame(schema={"customer_id": pl.Utf8, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32})
+            meta_df = pl.DataFrame(schema={"customer_id": pl.Utf8, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32})
         meta_path = os.path.join(cache_dir, "recall_meta.parquet")
         meta_df.write_parquet(meta_path)
 
@@ -280,7 +283,8 @@ class MultiRecallFusion:
             if uid not in recall_meta:
                 recall_meta[uid] = {}
             recall_meta[uid][row["article_id"]] = {
-                "channel": row["channel"], "rank": row["rank"]}
+                "channel": row["channel"], "rank": row["rank"],
+                "channel_rank": row.get("channel_rank", row["rank"])}
 
         logger.info(f"召回缓存已加载: {len(cands_dict):,} 用户 ← {cache_dir}")
         return cands_dict, recall_meta
@@ -291,36 +295,78 @@ class MultiRecallFusion:
         meta_path = os.path.join(cache_dir, "recall_meta.parquet")
         return os.path.exists(cands_path) and os.path.exists(meta_path)
 
-    def recall_many(self, user_ids: list, limit: int = RECALL_CANDIDATE_LIMIT) -> dict[str, list[int]]:
-        """批量多路召回 — Union + dedup（动态适配所有已注入通道）"""
-        budgets = self._budgets
-        result = {}
-        n = len(user_ids)
-        report_every = max(1, n // 10)
+    @staticmethod
+    def scan_recall_cache(cache_dir: str) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+        """扫描召回缓存返回 LazyFrame，避免一次性加载 4.3GB 全量 dict。
 
-        # ── 预计算各通道的批量召回结果 ──
+        用于训练样本构建的 lazy mode（TrainingSampleBuilder.build(cands_lazy=, meta_lazy=)）。
+        """
+        cands_path = os.path.join(cache_dir, "recall_cands.parquet")
+        meta_path = os.path.join(cache_dir, "recall_meta.parquet")
+        return pl.scan_parquet(cands_path), pl.scan_parquet(meta_path)
+
+    def recall_channels_separately(self, user_ids: list, parallel: bool = True
+                                   ) -> dict[str, dict[str, list[int]]]:
+        """逐通道召回（不融合），返回 {ch_name: {uid: [item_ids]}}。
+
+        parallel=True 时用 ThreadPoolExecutor 并行扫描各通道 parquet。
+        """
+        budgets = self._budgets
+        channel_names = list(self.channels.keys())
+
+        if parallel and len(channel_names) > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            def _recall_one_channel(name, ch):
+                budget = budgets.get(name, 100)
+                if hasattr(ch, "recall_many"):
+                    return name, ch.recall_many(user_ids, k=budget)
+                batch = {}
+                for uid in user_ids:
+                    cands = ch.recall_one(uid, k=budget)
+                    if cands:
+                        batch[str(uid)] = cands
+                return name, batch
+
+            channel_results = {}
+            with ThreadPoolExecutor(max_workers=min(len(channel_names), 8)) as ex:
+                futures = {ex.submit(_recall_one_channel, name, ch): name
+                          for name, ch in self.channels.items()}
+                for f in as_completed(futures):
+                    name, batch = f.result()
+                    channel_results[name] = batch
+            return channel_results
+
+        # 串行路径
         channel_results = {}
         for name, ch in self.channels.items():
             budget = budgets.get(name, 100)
-
-            # 标准通道: recall_many
             if hasattr(ch, "recall_many"):
                 channel_results[name] = ch.recall_many(user_ids, k=budget)
                 continue
-
-            # fallback: 逐用户 recall_one
             batch = {}
             for uid in user_ids:
                 cands = ch.recall_one(uid, k=budget)
                 if cands:
                     batch[str(uid)] = cands
             channel_results[name] = batch
+        return channel_results
 
-        # ── 逐用户融合 ──
+    def fuse_channel_results(self, channel_results: dict, user_ids: list,
+                             limit: int | None = None
+                             ) -> dict[str, list[int]]:
+        """融合已重排的逐通道结果 → {uid: [merged_item_ids]}。
+
+        channel_results: {ch_name: {uid: [item_ids]}}，item 已按重排分数排序。
+        """
+        if limit is None:
+            limit = RECALL_CANDIDATE_LIMIT
+        result = {}
+        n = len(user_ids)
+        report_every = max(1, n // 10)
+
         for i, uid in enumerate(user_ids):
             uid_str = str(uid)
-
-            # 收集该用户在各通道的召回结果
             channels = {}
             for name in self.channels:
                 if name not in channel_results:
@@ -330,7 +376,6 @@ class MultiRecallFusion:
 
             merged, meta = self._union_merge(channels, limit)
 
-            # 冷启动注入
             if len(merged) < limit and self._cold_items:
                 used = set(merged)
                 cold_pool = [c for c in self._cold_items if c not in used]
@@ -344,9 +389,19 @@ class MultiRecallFusion:
                     self._last_recall_meta[uid_str] = meta
 
             if (i + 1) % report_every == 0:
-                logger.info(f"  recall_many: {i + 1:,}/{n:,} ({len(result)} with candidates)")
+                logger.info(f"  fuse: {i + 1:,}/{n:,} ({len(result)} with candidates)")
 
         return result
+
+    def recall_many(self, user_ids: list, limit: int = RECALL_CANDIDATE_LIMIT,
+                    parallel: bool = True) -> dict[str, list[int]]:
+        """批量多路召回 — Union + dedup（动态适配所有已注入通道）。
+
+        内部调用 recall_channels_separately + fuse_channel_results。
+        parallel=True 时通道召回并行执行。
+        """
+        channel_results = self.recall_channels_separately(user_ids, parallel=parallel)
+        return self.fuse_channel_results(channel_results, user_ids, limit=limit)
 
     @staticmethod
     def from_channel_caches(channel_cache_dir: str, history=None, articles=None,

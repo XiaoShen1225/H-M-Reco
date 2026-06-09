@@ -34,6 +34,7 @@ for f in sorted(os.listdir(cache_dir)):
         continue
     channels[ch] = CachedChannel(ch, os.path.join(cache_dir, f))
 
+# 实验脚本：以下通道列表和权重是有意定义的实验配置参数
 ch_names = ["rule", "price_range", "profile", "repurchase", "cooccurrence", "item2vec", "trending", "complement"]
 active = {n: channels[n] for n in ch_names}
 budgets = {n: 300 for n in ch_names}

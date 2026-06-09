@@ -90,18 +90,52 @@ def _simple_holdout_split(samples: pl.DataFrame, valid_txn: pl.DataFrame,
     return train_df, valid_df
 
 
-def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12, chunk_users: int = None) -> tuple[list[dict], int]:
-    """分块召回+预测（自适应分块：基于实际 pair 数动态调整块大小）
+def _rerank_channel_results(ch_name, results, feat_builder, reranker_model):
+    """对单个通道的召回结果重排，返回 {uid: [reranked_items]}。
 
-    目标: 每块 ~3M pairs（控制特征矩阵在 ~1.2 GB 以内）。
-    首块根据保守估计计算，之后根据实测 pairs/user 动态调整。
+    results: {uid: [item_ids]} — 按原始排名排序
+    返回: {uid: [item_ids]} — 按重排分数降序排列
     """
+    uid_list, aid_list, rank_list = [], [], []
+    for uid, items in results.items():
+        for rank, aid in enumerate(items):
+            uid_list.append(uid)
+            aid_list.append(int(aid))
+            rank_list.append(rank)
+
+    if not uid_list:
+        return results
+
+    pairs = pl.DataFrame({"customer_id": uid_list, "article_id": aid_list})
+    feats = feat_builder.build_cheap_features_for_channel(
+        pairs, np.array(rank_list, dtype=np.float32))
+    scores = reranker_model.predict_proba(feats)[:, 1]
+
+    grouped = (
+        pairs.with_columns(pl.Series("_score", scores))
+        .sort("_score", descending=True)
+        .group_by("customer_id")
+        .agg(pl.col("article_id"))
+    )
+    return {row[0]: list(row[1]) for row in grouped.iter_rows()}
+
+
+def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12,
+                  chunk_users: int = None, channel_rerankers: dict | None = None
+                  ) -> tuple[list[dict], int]:
+    """分块召回+预测：逐通道召回 → 逐通道重排(并行) → 融合 → 精排 → top-12
+
+    目标: 每块 ~2M pairs（控制特征矩阵在 ~1.2 GB 以内）。
+    channel_rerankers: {channel_name: sklearn_model}，有模型的通道先重排再融合。
+    """
+    import os, tempfile, shutil
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     MAX_PAIRS_PER_CHUNK = 2_000_000
     MIN_CHUNK_USERS = 500
     MAX_CHUNK_USERS = 30000
     EST_PAIRS_PER_USER = 350  # RECALL_CANDIDATE_LIMIT=300，留余量
 
-    # psutil 可用时检测剩余内存，低内存环境降低 target
     try:
         import psutil
         avail_gb = psutil.virtual_memory().available / (1024 ** 3)
@@ -116,21 +150,56 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         chunk_users = max(MIN_CHUNK_USERS, min(MAX_CHUNK_USERS,
                          MAX_PAIRS_PER_CHUNK // EST_PAIRS_PER_USER))
 
-    submissions = []
+    # 确保 cheap lookups 在主线程初始化（避免多线程竞态）
+    if channel_rerankers and feat_builder._cheap_item_lookup is None:
+        feat_builder._build_cheap_lookups()
+
+    sub_tmpdir = tempfile.mkdtemp()
+    sub_part_paths = []
     total_pairs = 0
     n_chunks = 0
     t_start = time.time()
     pos = 0
     n_users = len(all_users)
-    pairs_history = []  # recent chunks' pairs/user ratios
+    pairs_history = []
 
     while pos < n_users:
         chunk_end = min(pos + chunk_users, n_users)
         chunk = all_users[pos:chunk_end]
         n_chunks += 1
 
-        cands_dict = fusion.recall_many(chunk)
+        # ── Phase 1: 逐通道召回（并行）──
+        channel_results = fusion.recall_channels_separately(chunk, parallel=True)
+
+        # ── Phase 2: 逐通道重排（并行）──
+        t_cheap = time.time()
+        if channel_rerankers:
+            rerank_tasks = {}
+            for ch_name, results in channel_results.items():
+                if ch_name in channel_rerankers and results:
+                    rerank_tasks[ch_name] = (results, channel_rerankers[ch_name])
+
+            if rerank_tasks:
+                def _rerank(name_results_model):
+                    name, (results, model) = name_results_model
+                    return name, _rerank_channel_results(name, results, feat_builder, model)
+
+                with ThreadPoolExecutor(max_workers=min(len(rerank_tasks), 8)) as ex:
+                    futures = {ex.submit(_rerank, item): item[0]
+                              for item in rerank_tasks.items()}
+                    for f in as_completed(futures):
+                        ch_name, reranked = f.result()
+                        channel_results[ch_name] = reranked
+
+                logger.info(f"    重排: {len(rerank_tasks)} 通道 ({time.time()-t_cheap:.1f}s)")
+        else:
+            t_cheap = 0
+
+        # ── Phase 3: 融合 ──
+        cands_dict = fusion.fuse_channel_results(channel_results, chunk)
         recall_meta = fusion.get_all_recall_meta(user_ids=chunk)
+        del channel_results
+
         uid_list, aid_list = [], []
         for uid_str, aids in cands_dict.items():
             if not aids:
@@ -148,17 +217,17 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         del uid_list, aid_list
         total_pairs += n_pairs_chunk
 
+        # ── Phase 4: 全特征 + 精排 ──
         t_feat = time.time()
         feats = feat_builder.build_pair_features(pairs, recall_meta=recall_meta)
-        logger.info(f"    构建特征 ({n_pairs_chunk:,} pairs, {chunk_end-pos} users)... {time.time()-t_feat:.1f}s")
+        logger.info(f"    构建特征 ({len(pairs):,} pairs, {chunk_end-pos} users)..."
+                    f" {time.time()-t_feat:.1f}s")
 
         scores = ranker.predict_proba(feats)
         pairs = pairs.with_columns(pl.Series("_score", scores))
         del feats, scores
         t_pred = time.time()
 
-        # ── 批量构建 submission（向量化替代逐行拼接）──
-        # 使用 Polars 原生操作避免 Python 循环
         submission_df = (
             pairs
             .with_columns(
@@ -180,9 +249,9 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
             )
         )
 
-        # 转换为字典列表（与原格式兼容）
-        batch_submissions = submission_df[["customer_id", "prediction"]].to_dicts()
-        submissions.extend(batch_submissions)
+        part_path = os.path.join(sub_tmpdir, f"sub_{n_chunks:05d}.parquet")
+        submission_df.select(["customer_id", "prediction"]).write_parquet(part_path)
+        sub_part_paths.append(part_path)
 
         n_pairs = n_pairs_chunk
         del pairs, submission_df
@@ -192,7 +261,6 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         n_users_in_chunk = chunk_end - pos
         pairs_per_user = n_pairs / max(n_users_in_chunk, 1)
         pairs_history.append(pairs_per_user)
-        # 用最近 3 块的滑动平均值预测下一块的 pair 数
         if len(pairs_history) > 3:
             pairs_history.pop(0)
         avg_ppu = sum(pairs_history) / len(pairs_history)
@@ -205,10 +273,21 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         if n_chunks <= 3 or n_chunks % max(1, n_users // chunk_users // 10) == 0 or pos >= n_users:
             elapsed = time.time() - t_start
             eta = elapsed / max(pos, 1) * (n_users - pos)
+            timing_parts = []
+            if t_cheap:
+                timing_parts.append(f"rerank={t_feat-t_cheap:.1f}s")
+            timing_parts.append(f"feat={t_pred-t_feat:.1f}s")
+            timing_parts.append(f"pred={time.time()-t_pred:.1f}s")
             logger.info(f"  预测: {pos:,}/{n_users:,} 用户 | {n_chunks} 块 | "
                   f"{elapsed:.0f}s 已用 | ETA {eta:.0f}s | "
-                  f"feat={t_pred-t_feat:.1f}s pred={time.time()-t_pred:.1f}s")
+                  f"{' '.join(timing_parts)}")
 
+    if sub_part_paths:
+        final_df = pl.scan_parquet(sub_part_paths).collect()
+        submissions = final_df.to_dicts()
+    else:
+        submissions = []
+    shutil.rmtree(sub_tmpdir, ignore_errors=True)
     return submissions, total_pairs
 
 
@@ -345,17 +424,24 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         assert MultiRecallFusion.recall_cache_exists(fold_cache_dir), \
             f"召回缓存不存在: {fold_cache_dir}\n请先运行: python scripts/run_recall.py"
         logger.info(f"  召回缓存命中: {fold_cache_dir}")
-        cached_cands, cached_meta = MultiRecallFusion.load_recall_cache(fold_cache_dir)
-        recall_100 = recall_at_k(gt, cached_cands, k=100)
-        recall_300 = recall_at_k(gt, cached_cands, k=300)
-        recall_500 = recall_at_k(gt, cached_cands, k=500)
+        # 使用 lazy scan 避免一次性加载全量 dict（节省 ~4.3GB 峰值）
+        cands_lazy, meta_lazy = MultiRecallFusion.scan_recall_cache(fold_cache_dir)
+        # 计算 recall 需要 dict（一次性 collect，用完释放）
+        cands_for_recall = cands_lazy.collect()
+        recall_dict = {row["customer_id"]: list(row["article_ids"])
+                       for row in cands_for_recall.iter_rows(named=True)}
+        recall_100 = recall_at_k(gt, recall_dict, k=100)
+        recall_300 = recall_at_k(gt, recall_dict, k=300)
+        recall_500 = recall_at_k(gt, recall_dict, k=500)
+        del cands_for_recall, recall_dict
+        gc.collect()
         logger.info(f"  Recall@100={recall_100:.4f}  Recall@300={recall_300:.4f}  Recall@500={recall_500:.4f} (from cache)")
 
         sample_builder = TrainingSampleBuilder(fusion, feat_builder, valid_clean)
         t_samples = time.time()
         samples = sample_builder.build(
             user_sample_frac=0.1 if sample_frac else None,
-            cached_cands=cached_cands, cached_meta=cached_meta)
+            cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=15000)
         logger.info(f"  样本构建: {time.time()-t_samples:.1f}s")
 
         # ── 时间维度训练/验证切分 ──
@@ -549,11 +635,12 @@ def generate_submission(articles: pl.DataFrame, customers: pl.DataFrame, transac
     assert MultiRecallFusion.recall_cache_exists(sub_cache_dir), \
         f"召回缓存不存在: {sub_cache_dir}\n请先运行: python scripts/run_recall.py"
     logger.info("  召回缓存命中")
-    cached_cands, cached_meta = MultiRecallFusion.load_recall_cache(sub_cache_dir)
+    # 使用 lazy scan 避免一次性加载全量 dict（节省 ~4.3GB 峰值）
+    cands_lazy, meta_lazy = MultiRecallFusion.scan_recall_cache(sub_cache_dir)
 
     logger.info("  构造训练样本 + 训练 LightGBM...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build(cached_cands=cached_cands, cached_meta=cached_meta)
+    samples = sample_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=15000)
     train_df, valid_df = _simple_holdout_split(samples, valid)
     del samples
     gc.collect()

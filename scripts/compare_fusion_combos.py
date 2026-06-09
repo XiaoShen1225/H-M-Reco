@@ -42,6 +42,7 @@ active = {k: v for k, v in all_channels.items() if k not in skip}
 print(f"\n  active channels: {list(active.keys())}")
 
 # ── 测试组合 ──
+# 实验脚本：以下通道组合是有意定义的实验配置参数
 combos = [
     ("6ch (baseline)", ["rule", "price_range", "profile", "repurchase", "cooccurrence", "item2vec"]),
     ("6ch + trending", ["rule", "price_range", "profile", "repurchase", "cooccurrence", "item2vec", "trending"]),

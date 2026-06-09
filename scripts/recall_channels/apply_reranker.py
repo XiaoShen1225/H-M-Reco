@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 
 from hm_recommender.config import get_cache_dirs
 from hm_recommender.data.loader import load_data
+from hm_recommender.experiment import ChannelRegistry
 from datetime import timedelta
 import polars as pl
 import numpy as np
@@ -31,8 +32,7 @@ cache_dir = get_cache_dirs(full=False)
 CHANNEL_CACHE = cache_dir["channel_cache_dir"]
 MODEL_DIR = os.path.join(cache_dir["channel_state_dir"], "reranker")
 
-ALL_CHANNELS = ["rule", "trending", "price_range", "repurchase",
-                "cooccurrence", "item2vec", "complement"]
+ALL_CHANNELS = ChannelRegistry().enabled_names()
 
 if args.all:
     channels = ALL_CHANNELS
@@ -158,31 +158,23 @@ print(f"  user_lookup: {user_lookup.height:,} 行")
 print(f"  准备完成 ({time.time()-t0:.0f}s)")
 
 # ═══════════════════════════════════════════════
-# 2. 逐通道重排（规则 #11: lazy scan + 分批 join）
+# 2. 逐通道重排（并行，规则 #11: lazy scan + 分批 join）
 # ═══════════════════════════════════════════════
-default_us = {
-    "buy_count": 1, "active_days": 0, "avg_price": global_avg_price, "unique_items": 1,
-    "top_types": [], "top_affinities": [],
-}
-md_ns_int = np.datetime64(md, 'ns').astype(np.int64)
-main_groups = {"Ladieswear", "Menswear", "Baby/Children", "Divided"}
-basic_colours = {"Black", "White", "Grey", "Navy", "Blue"}
 
-for ch in channels:
-    print(f"\n[{ch}] 加载模型 + 重排 ...")
-    t_ch = time.time()
-
-    model_path = os.path.join(MODEL_DIR, f"{ch}_reranker_v2.pkl")
+def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
+                         default_us, md_ns_int, main_groups, basic_colours, batch_size):
+    """重排单个通道 parquet，返回 (ch, msg)。"""
+    model_path = os.path.join(model_dir, f"{ch}_reranker_v2.pkl")
     if not os.path.exists(model_path):
-        print(f"  跳过: 模型不存在 ({model_path})")
-        continue
+        return ch, f"跳过: 模型不存在 ({model_path})"
     with open(model_path, "rb") as f:
         model = pickle.load(f)
 
-    parquet_path = os.path.join(CHANNEL_CACHE, f"{ch}.parquet")
+    parquet_path = os.path.join(channel_cache, f"{ch}.parquet")
     if not os.path.exists(parquet_path):
-        print(f"  跳过: parquet 不存在 ({parquet_path})")
-        continue
+        return ch, f"跳过: parquet 不存在 ({parquet_path})"
+
+    t0 = time.time()
 
     # ── 规则 #9: 用 categorical 获取 int uid ──
     df_meta = pl.read_parquet(parquet_path).select(["user_id", "article_id"])
@@ -193,38 +185,32 @@ for ch in channels:
     ))
     n_total = df_meta.height
     n_users = len(cat_to_str)
-    print(f"  {n_total:,} 行, {n_users:,} 用户")
 
     uid_ints = uid_cat.to_physical().to_numpy().astype(np.int32)
     aids_all = df_meta["article_id"].to_numpy().astype(np.int32)
     del df_meta, uid_cat; gc.collect()
 
-    # 重新读全部 3 列 (分批做 join)
     lazy = pl.scan_parquet(parquet_path)
 
     # ── 规则 #11: lazy scan + slice → 分批 join + 特征 + 预测 ──
     all_scores = np.empty(n_total, dtype=np.float32)
-    n_batches = (n_total + BATCH_SIZE - 1) // BATCH_SIZE
-    print(f"  predicting ({n_batches} batches) ...")
+    n_batches = (n_total + batch_size - 1) // batch_size
 
     for b in range(n_batches):
-        start = b * BATCH_SIZE
-        end = min(start + BATCH_SIZE, n_total)
+        start = b * batch_size
+        end = min(start + batch_size, n_total)
 
-        # 分批 collect → 小 DataFrame (300K × 3 cols → ~50MB)
         batch = lazy.slice(start, end - start).collect()
         batch = batch.with_columns([
             pl.col("user_id").cast(pl.Utf8),
             pl.col("article_id").cast(pl.Int64),
         ])
 
-        # 分批 join 特征表（规则 #11: 只物化当前 batch 的 join 结果）
         batch = (batch
             .join(item_lookup, on="article_id", how="left")
             .join(user_lookup, left_on="user_id", right_on="customer_id", how="left")
         )
 
-        # 填充缺失用户
         batch = batch.with_columns([
             pl.col("buy_count").fill_null(default_us["buy_count"]),
             pl.col("active_days").fill_null(default_us["active_days"]),
@@ -234,8 +220,7 @@ for ch in channels:
 
         n = len(batch)
 
-        # 提取列到 numpy（不再通过 to_list）
-        rank = batch["rank"].to_numpy().astype(np.float32)
+        rank_arr = batch["rank"].to_numpy().astype(np.float32)
         gpop = batch["global_pop"].to_numpy().astype(np.float32)
         rpop = batch["recent_pop"].to_numpy().astype(np.float32)
         median_p = batch["median_price"].to_numpy().astype(np.float32)
@@ -254,9 +239,8 @@ for ch in channels:
 
         feats = np.empty((n, 19), dtype=np.float32)
 
-        # 向量化特征
-        feats[:, 0] = rank / 300.0
-        feats[:, 1] = 1.0 / (rank + 1)
+        feats[:, 0] = rank_arr / 300.0
+        feats[:, 1] = 1.0 / (rank_arr + 1)
         feats[:, 2] = np.log1p(gpop)
         feats[:, 3] = np.log1p(rpop)
         trend_ratio = np.divide(rpop, np.maximum(gpop, 1))
@@ -281,7 +265,6 @@ for ch in channels:
         feats[:, 14] = np.array([c in basic_colours for c in colour], dtype=np.float32)
         feats[:, 17] = 1.0 / np.maximum(type_rank_col, 1)
 
-        # Per-row list 匹配（仅 3 个特征需要）
         for i in range(n):
             p = ptype[i] if ptype[i] is not None else ""
             tt = list(top_types[i]) if top_types[i] is not None else []
@@ -301,19 +284,12 @@ for ch in channels:
 
         del batch, feats; gc.collect()
 
-        if (b + 1) % 20 == 0 or b == n_batches - 1:
-            print(f"  批次 {b+1}/{n_batches} ({end/n_total:.0%})")
-
     # ── 规则 #9 + #10: int uid + numpy lexsort ──
-    print("  sorting ...")
-
-    # lexsort: (uid asc, score desc, aid asc)
     sort_idx = np.lexsort((aids_all, -all_scores.astype(np.float64), uid_ints))
     sorted_uid_ints = uid_ints[sort_idx]
     sorted_aids = aids_all[sort_idx]
     del uid_ints, aids_all, sort_idx; gc.collect()
 
-    # 计算 per-user rank
     new_ranks = np.empty(n_total, dtype=np.int32)
     run_start = 0
     for i in range(1, n_total + 1):
@@ -321,7 +297,6 @@ for ch in channels:
             new_ranks[run_start:i] = np.arange(0, i - run_start, dtype=np.int32)
             run_start = i
 
-    # 映射回原始 user_id 字符串
     sorted_uids = [cat_to_str[i] for i in sorted_uid_ints]
     del sorted_uid_ints
 
@@ -329,7 +304,6 @@ for ch in channels:
     backup_path = parquet_path.replace(".parquet", "_orig.parquet")
     if not os.path.exists(backup_path):
         os.rename(parquet_path, backup_path)
-        print(f"  备份: {backup_path}")
 
     out_df = pl.DataFrame({
         "user_id": sorted_uids,
@@ -340,9 +314,34 @@ for ch in channels:
         pl.col("rank").cast(pl.Int32),
     ])
     out_df.write_parquet(parquet_path, compression="zstd")
-    print(f"  重排完成: {len(out_df):,} 行 ({time.time()-t_ch:.0f}s)")
 
     del out_df, all_scores, sorted_uids, sorted_aids, new_ranks
     gc.collect()
+
+    elapsed = time.time() - t0
+    return ch, f"{n_total:,} 行, {n_users:,} 用户 | {elapsed:.0f}s"
+
+
+default_us = {
+    "buy_count": 1, "active_days": 0, "avg_price": global_avg_price, "unique_items": 1,
+    "top_types": [], "top_affinities": [],
+}
+md_ns_int = np.datetime64(md, 'ns').astype(np.int64)
+main_groups = {"Ladieswear", "Menswear", "Baby/Children", "Divided"}
+basic_colours = {"Black", "White", "Grey", "Navy", "Blue"}
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+print(f"\n并行重排 {len(channels)} 个通道 ...")
+with ThreadPoolExecutor(max_workers=min(len(channels), 8)) as ex:
+    futures = {
+        ex.submit(_rerank_one_channel, ch, item_lookup, user_lookup,
+                  MODEL_DIR, CHANNEL_CACHE, default_us, md_ns_int,
+                  main_groups, basic_colours, BATCH_SIZE): ch
+        for ch in channels
+    }
+    for f in as_completed(futures):
+        ch, msg = f.result()
+        print(f"  [{ch}] {msg}")
 
 print(f"\n全部完成 ({time.time()-t0:.0f}s)")

@@ -10,7 +10,7 @@
     python scripts/predict.py -n 5000            # 评估 5000 用户
     python scripts/predict.py --full             # 全量 137 万用户
 """
-import sys, os, time, argparse, pathlib
+import sys, os, time, argparse, pathlib, pickle
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
@@ -97,6 +97,19 @@ def main():
     except (ImportError, ModuleNotFoundError):
         pass
 
+    # 加载逐通道重排器（已有模型）
+    channel_rerankers = {}
+    reranker_dir = os.path.join(cache_dirs["channel_state_dir"], "reranker")
+    for ch in ChannelRegistry().enabled_names():
+        path = os.path.join(reranker_dir, f"{ch}_reranker_v2.pkl")
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                channel_rerankers[ch] = pickle.load(f)
+    if channel_rerankers:
+        print(f"  已加载 {len(channel_rerankers)} 个重排器")
+    else:
+        print(f"  未找到重排器模型，跳过重排阶段 (reranker_dir={reranker_dir})")
+
     if args.eval_users or not args.full:
         eval_n = args.eval_users or 10000
         v_clean = tc.transform(valid, filter_price=False)
@@ -107,7 +120,9 @@ def main():
         eval_ids = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
         print(f"评估用户: {n_eval:,} / {len(all_gt_users):,}")
 
-        submissions_list, total_pairs = _predict_loop(fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
+        submissions_list, total_pairs = _predict_loop(
+            fusion, feat_builder, ranker, eval_ids, top_k=TOP_K,
+            channel_rerankers=channel_rerankers)
         submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
                                             top_k=TOP_K, target_users=set(eval_ids))
 
@@ -132,7 +147,9 @@ def main():
         print(f"总耗时: {time.time()-t0:.0f}s")
     else:
         all_users = transactions["customer_id"].unique().to_list()
-        submissions_list, total_pairs = _predict_loop(fusion, feat_builder, ranker, all_users, top_k=TOP_K)
+        submissions_list, total_pairs = _predict_loop(
+            fusion, feat_builder, ranker, all_users, top_k=TOP_K,
+            channel_rerankers=channel_rerankers)
         submissions_list = _cold_start_fill(submissions_list, customers, history, fusion, top_k=TOP_K)
         sub_df = pl.DataFrame(submissions_list)
         path = f"{OUTPUT_DIR}/Submission.csv"

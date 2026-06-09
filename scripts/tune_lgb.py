@@ -35,14 +35,13 @@ def parse_args():
     p.add_argument("--trials", "-t", type=int, default=100, help="Optuna trial 数")
     p.add_argument("--storage", type=str, default=None, help="Optuna storage URL")
     p.add_argument("--study", type=str, default="lgb_ranker_v2", help="Study 名称")
-    p.add_argument("--full", action="store_true", help="生产模式: cache_full/")
     return p.parse_args()
 
 
-def prepare_data(sample_frac, full):
+def prepare_data(sample_frac):
     """加载数据、清洗、构建特征 — 与 train.py 完全一致的流程"""
     ensure_output_dir()
-    cache_dirs = get_cache_dirs(full=full)
+    cache_dirs = get_cache_dirs(full=False)
     feat_store_dir = cache_dirs["feat_store_dir"]
     ch_cache_dir = cache_dirs["channel_cache_dir"]
 
@@ -110,7 +109,7 @@ def main():
     args = parse_args()
     t_total = time.time()
 
-    train_df, valid_df = prepare_data(args.sample, args.full)
+    train_df, valid_df = prepare_data(args.sample)
     feat_cols, X_train, y_train, train_groups, X_valid, y_valid, valid_groups = \
         get_train_valid_arrays(train_df, valid_df)
 

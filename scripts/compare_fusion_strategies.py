@@ -12,6 +12,7 @@ from hm_recommender.evaluation import ground_truth_from_transactions, recall_at_
 from hm_recommender.data.loader import load_data
 from hm_recommender.data import TransactionCleaner
 
+# 实验脚本：以下通道列表/budgets/weights 是实验配置参数，有意不同于 Registry 默认值
 CHANNEL_NAMES = ["rule", "price_range", "profile", "repurchase", "cooccurrence", "item2vec"]
 N_USERS = 15000
 SEED = 610

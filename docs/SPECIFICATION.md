@@ -1,6 +1,6 @@
-# H&M 推荐系统 — 行为规范文档 (Specification)
+# H&M 推荐系统 — 架构与基线规范
 
-**Version**: 2.1 | **Last Updated**: 2026-06-07 | **Audience**: AI agent + 开发者
+**Version**: 3.0 | **Last Updated**: 2026-06-09 | **Audience**: AI agent + 开发者
 
 ---
 
@@ -50,7 +50,7 @@
 | **eval** | `output/cache/` | max_date-7d 之前 | max_date-7d 之后 (7天) | 评估、调参、实验 |
 | **full** | `output/cache_full/` | 全部数据 | 无 | Kaggle 提交生成 |
 
-**硬性规则**: eval 脚本 MUST 只读 `cache/`，full 脚本 MUST 只读 `cache_full/`。交叉使用 → 数据泄漏 → 全部评估指标无效。
+**数据完整性规则**：详见 `docs/rules/data-integrity.md`（R001-R004）。
 
 ---
 
@@ -87,7 +87,7 @@ MAP@K = (1 / |GT_users|) × Σ(u in GT_users) AP@K(u)
 ```
 
 **计算范围**: 传入 `mapk()` 的 `actual` 字典中的**所有用户**。不是有 GT 命中或候选覆盖的用户。
-**当前最佳基线**: MAP@12 ≈ 0.0286（见 memory `baseline-restoration-20260606.md`）。
+**当前最佳基线**: MAP@12 ≈ 0.0367（v8 权重 + 共现时间加权 + 组内打乱修复, best_iteration=706）。
 
 ### 2.3 Recall@K — 召回覆盖率
 
@@ -126,55 +126,17 @@ MAP@12 ≤ Recall@300（理论上限）
      若所有 GT 都在候选池但排序随机 → MAP@12 ≈ Recall@300 × (12/300) ≈ 0.28 × 0.04 ≈ 0.011
      若排序完美                     → MAP@12 ≈ Recall@300（理想上限）
      
-实际 MAP@12 ≈ 0.03，说明:
+实际 MAP@12 ≈ 0.0367，说明:
   - 排序器从 300 候选中有效地把 GT 商品提到了前 12
-  - 瓶颈在召回端: 28% 的 GT 被覆盖，但其中只有 ~10% 能排到 top-12
+  - 瓶颈在召回端: 28% 的 GT 被覆盖，但其中只有 ~13% 能排到 top-12
   - 改善方向: 提高 Recall@300 → 更多 GT 进候选池 → MAP 自然提升
 ```
 
 ---
 
-## 3. 最高优先级规则：双缓存隔离
+## 3. 脚本依赖链 (Execution Order)
 
-### 3.1 规则
-
-> **eval 脚本 MUST 只读 `output/cache/`。full 脚本 MUST 只读 `output/cache_full/`。两者永远不可交叉。**
-
-违反此规则导致全部评估指标无效（数据泄漏）。
-
-### 3.2 脚本分类
-
-| 脚本 | 模式 | 缓存目录 | 原因 |
-|------|------|----------|------|
-| `eval_channels.py` | **eval** | `cache/` | 逐通道评估 |
-| `tune_recall.py` | **eval** | `cache/` | 调参必须隔离 |
-| `rerank_eval.py` | **eval** | `cache/` | 重排器训练 |
-| `validate.py` | **eval** | `cache/` | MAP@12 采样验证 |
-| `ab_sample.py` | **eval** | `cache/` | A/B 快速对比 |
-| `feat_shap_audit.py` | **eval** | `cache/` | SHAP 特征审计 |
-| `predict.py -n N` | **eval** | `cache/` | 评估模式预测 |
-| `predict.py --full` | **full** | `cache_full/` | Kaggle 提交 |
-| `run_recall.py --full` | **full** | `cache_full/` | 全量召回缓存 |
-| `train.py --full` | **full** | `cache_full/` | 全量模型训练 |
-| `prepare_features.py --full` | **full** | `cache_full/` | 全量 Feature Store |
-
-### 3.3 泄漏机制 (Why This Matters)
-
-当 eval 评估误用 full 缓存时：
-- **repurchase**: UserIndex 包含验证周商品 → GT 商品被当作"复购"返回 → Recall 虚高 ~99%
-- **item2vec**: 验证周商品参与 embedding 平均 → 向量被污染
-- **cooccurrence**: 验证周共现被标记为 seed 后排除 → 反向压低
-- **rule/profile/price_range**: 用户偏好被验证周数据污染
-
-### 3.4 安全校验
-
-任何时候调用 `get_cache_dirs(full=...)` 时，参数 MUST 与调用场景匹配。不确定时，查 3.2 表格。
-
----
-
-## 4. 脚本依赖链 (Execution Order)
-
-### 4.1 eval 模式完整流程
+### 3.1 eval 模式完整流程
 
 ```
 Step 1: 构建通道 parquet (首次或通道代码变更后)
@@ -183,8 +145,9 @@ Step 1: 构建通道 parquet (首次或通道代码变更后)
 Step 2: 训练通道内重排器
   rerank_eval.py → output/cache/channels/reranker/{name}_reranker_v2.pkl
 
-Step 3: 应用重排器
-  apply_reranker.py → 覆盖 parquet, 备份 _orig.parquet
+Step 3: 应用重排器（8 通道并行）
+  apply_reranker.py --all → 覆盖 parquet, 备份 _orig.parquet
+  apply_reranker.py -c <name> → 单通道重排
 
 Step 4: 评估各通道 Recall (可选)
   eval_channels.py → 终端 R@100 / R@300
@@ -209,7 +172,7 @@ Step 10: 验证 MAP@12
   validate.py --full → 全体验证买家评估
 ```
 
-### 4.2 增量变更后的最小重跑
+### 3.2 增量变更后的最小重跑
 
 | 变更内容 | 需重跑的步骤 |
 |----------|-------------|
@@ -218,13 +181,31 @@ Step 10: 验证 MAP@12
 | 仅修改 LightGBM 特征/训练参数 | Step 7 → Step 9 → Step 10 |
 | 仅修改重排器 | Step 2 → Step 3 → Step 7 → Step 8 → Step 10 |
 
+### 3.3 脚本分类（缓存隔离）
+
+| 脚本 | 模式 | 缓存目录 | 原因 |
+|------|------|----------|------|
+| `eval_channels.py` | **eval** | `cache/` | 逐通道评估 |
+| `tune_recall.py` | **eval** | `cache/` | 调参必须隔离 |
+| `rerank_eval.py` | **eval** | `cache/` | 重排器训练 |
+| `validate.py` | **eval** | `cache/` | MAP@12 采样验证 |
+| `ab_sample.py` | **eval** | `cache/` | A/B 快速对比 |
+| `feat_shap_audit.py` | **eval** | `cache/` | SHAP 特征审计 |
+| `predict.py -n N` | **eval** | `cache/` | 评估模式预测 |
+| `predict.py --full` | **full** | `cache_full/` | Kaggle 提交 |
+| `run_recall.py --full` | **full** | `cache_full/` | 全量召回缓存 |
+| `train.py --full` | **full** | `cache_full/` | 全量模型训练 |
+| `prepare_features.py --full` | **full** | `cache_full/` | 全量 Feature Store |
+
+**完整数据完整性规则**：详见 `docs/rules/data-integrity.md`（R001-R004）。
+
 ---
 
-## 5. 通道管理规范
+## 4. 通道管理规范
 
-### 5.1 活跃通道 (8 个)
+### 4.1 活跃通道 (8 个)
 
-`experiment.py` → `ChannelRegistry._CHANNEL_DEFS` 是**唯一权威来源**。
+`experiment.py` → `ChannelRegistry._CHANNEL_DEFS` 是**唯一权威来源**（规则 R201, 详见 `docs/rules/code-patterns.md`）。
 
 | 通道 | R@300 | 重排器 | 说明 |
 |------|-------|--------|------|
@@ -237,7 +218,7 @@ Step 10: 验证 MAP@12
 | cooccurrence | 12.25% | Y | 时间加权 Jaccard (λ=0.02, 半衰期~35天) + numba + 视觉补充 (4.99M 视觉边) |
 | item2vec | 6.08% | Y | Word2Vec 序列嵌入 |
 
-### 5.2 视觉相似度基础设施 (`VisualSimilarityService`)
+### 4.2 视觉相似度基础设施 (`VisualSimilarityService`)
 
 ViT-B/16 (768-dim) + FAISS IndexFlatIP 已部署为**共享单例服务**，覆盖 105,100 商品 (99.6%)。
 不作为独立召回通道（R@300 仅 1.63%），而是注入到：
@@ -248,7 +229,7 @@ ViT-B/16 (768-dim) + FAISS IndexFlatIP 已部署为**共享单例服务**，覆�
 | **FeatureBuilder (排序)** | 3 个视觉相似度特征 (`vis_sim_max`, `vis_sim_top3_mean`, `vis_sim_latest`) | 待评估 |
 | **RepurchaseRecall** | 视觉扩展复购 (待实现) | — |
 
-### 5.3 共现时间加权
+### 4.3 共现时间加权
 
 `CooccurrenceRecall._build()` 使用指数时间衰减: `weight = exp(-λ × days_ago)`
 
@@ -261,25 +242,25 @@ ViT-B/16 (768-dim) + FAISS IndexFlatIP 已部署为**共享单例服务**，覆�
 
 numba `@njit` 加速 Jaccard 边提取 (~4s vs ~20s Python)，总构建时间 ~140s/trial。
 
-### 5.4 已弃用通道 (`enabled: False`)
+### 4.4 已弃用通道 (`enabled: False`)
 
 | 通道 | 弃用原因 |
 |------|----------|
-| ALS, Two-Tower, Content, SVD, item_attribute, global_hot, Geo | R@300 过低或无效 |
+| ALS, Two-Tower, Content, Visual, item_attribute, global_hot, Geo | R@300 过低或无效 |
 
-### 5.5 添加/移除通道流程
+### 4.5 添加/移除通道流程
 
 1. 修改 `experiment.py` `_CHANNEL_DEFS`（enabled, budget, weight）
 2. 修改 `src/hm_recommender/recall/__init__.py`
 3. 修改 `experiment.py` 的 `_CLASS_MAP` 和 `build_all()`
 4. 创建通道脚本和召回类
-5. 运行完整 eval 流程 §4.1
+5. 运行完整 eval 流程 §3.1
 
 ---
 
-## 6. 模型训练规范
+## 5. 模型训练规范
 
-### 6.1 训练样本构造
+### 5.1 训练样本构造
 
 ```
 TrainingSampleBuilder.build():
@@ -288,23 +269,24 @@ TrainingSampleBuilder.build():
      - 正样本: GT_u ∩ candidates_u → label=1
      - 负样本: candidates_u ∖ GT_u → label=0, 最多 max(100, |pos|×100)
      - 若正样本=0: 保底机制 → 随机从 GT_u 选一个未召回商品加入 (safeguard)
-  3. _simple_holdout_split: 按验证期中后 20% 天的用户做 holdout
-  4. 分块 (chunk_users=15000) 构造特征 + 写临时 parquet
+  3. 组内随机打乱 (shuffle=True, 防止 LambdaRank 数据序躺平)
+  4. _simple_holdout_split: 按验证期中后 20% 天的用户做 holdout
+  5. 分块 (chunk_users=15000) 构造特征 + 写临时 parquet
 ```
 
-### 6.2 LightGBM 参数
+### 5.2 LightGBM 参数
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
 | `objective` | `lambdarank` | 排序损失 |
 | `num_leaves` | 16 | Optuna v2 调参结果 |
-| `learning_rate` | 0.011252 | 当前最佳学习率 (best_iteration=626) |
+| `learning_rate` | 0.011252 | 当前最佳学习率 (best_iteration=706) |
 | `lambdarank_truncation_level` | 25 | 截断级别 |
 | `early_stopping` | 30 | 早停轮次 |
 | `eval_at` | [12] | 按 MAP@12 早停 |
 | `num_threads` | 环境变量 `CPU_NUM_THREADS` 控制 |
 
-### 6.3 `_simple_holdout_split` 逻辑
+### 5.3 `_simple_holdout_split` 逻辑
 
 ```
 1. 从 valid 交易获取全部日期，排序
@@ -318,15 +300,17 @@ TrainingSampleBuilder.build():
 
 ---
 
-## 7. 性能约束 (Memory Budget)
+## 6. 性能约束 (Memory Budget)
 
-### 7.1 硬性限制
+### 6.1 硬性限制
 
 - 系统总内存：**16 GB**
 - 峰值内存 MUST 控制在 **12 GB** 以内
 - `chunk_users=15000` — 当前最优值（30000 OOM，5000 偏慢）
 
-### 7.2 禁止模式
+### 6.2 禁止模式 & 确定性约束
+
+**完整规则**：详见 `docs/rules/performance.md`（R101-R109）。
 
 | # | 禁止 | 正确 |
 |---|------|------|
@@ -337,27 +321,22 @@ TrainingSampleBuilder.build():
 | 5 | list-of-tuples 构建 DataFrame | numpy columnar |
 | 6 | 累积 chunk 结果到 list | 写临时 parquet |
 | 7 | 字符串列 `to_list()` 后传给 Polars | categorical encoding |
-
-### 7.3 Polars Streaming 非确定性 (CRITICAL)
-
-> **Polars 1.41.2 `collect(streaming=True)` 哈希 join 每次返回不同行值。**
-
-**热路径上禁止 `streaming=True`**。`features.py:1116` 已修复。
-`_precompute()` 中的 streaming 不受影响（单次执行写 parquet）。
+| 8 | 热路径 `collect(streaming=True)` | `collect()` |
 
 ---
 
-## 8. 融合机制 (Fusion)
+## 7. 融合机制 (Fusion)
 
 - **策略**: `weighted_rrf` — 共识数 DESC → 权重和 DESC → 最优排名 ASC
 - **候选数**: `RECALL_CACHE_K=300`（每通道）× 融合 → `RECALL_CANDIDATE_LIMIT=300`（每人最终候选）
-- **权重/budget**: 存储在 `experiment.py` `_CHANNEL_DEFS`
+- **权重/budget**: 存储在 `experiment.py` `_CHANNEL_DEFS`（唯一权威来源）
+- **逐通道重排**: 召回后、融合前执行。19 廉价特征 + 每通道 LightGBM 二分类器 → 重排通道内排序 → 融合时 consensus 看到高质量 best_rank。`apply_reranker.py` 离线并行写入 parquet，`_predict_loop` 在线并行执行。
 
 ---
 
-## 9. 特征工程规范
+## 8. 特征工程规范
 
-### 9.1 特征分类
+### 8.1 特征分类
 
 | 类别 | 来源 | 示例 |
 |------|------|------|
@@ -367,7 +346,7 @@ TrainingSampleBuilder.build():
 | 召回特征 | `build_pair_features` 从 meta_df 计算 | `recall_channel_{ch}`, `recall_channel_rank_norm` |
 | 交叉特征 | `build_pair_features` 组合计算 | `item_sales_temporal_decay`, `price_log_deviation` |
 
-### 9.2 Feature Store
+### 8.2 Feature Store
 
 预计算缓存 (`output/cache/features/`)：
 - `item_stats.parquet` — 所有商品级统计量
@@ -377,18 +356,18 @@ TrainingSampleBuilder.build():
 - `article_price.parquet` — 价格特征
 - `global_stats.json`, `type_codes.pkl`, `fav_map.parquet` 等
 
-### 9.3 DROPPED_FEATURES
+### 8.3 DROPPED_FEATURES
 
 `config.py` `DROPPED_FEATURES` 中的特征在训练/预测时被排除。当前列表：
 - SHAP 伪特征：`user_sales_14d`, `club_member_status_code`
 - 死特征：`is_repurchase`, `days_since_last_purchase_norm`
 - 被 share 覆盖的二元特征：`user_bought_*`, `user_*_count`
 
-**添加新特征后又删除时**，MUST 同步从 `_precompute()` 和 `_build_feature_names()` 中移除，并重建 Feature Store。
+**特征同步规则**：详见 `docs/rules/code-patterns.md`（R202）。
 
 ---
 
-## 10. 验证检查清单
+## 9. 验证检查清单
 
 ```bash
 # 1. 缓存完整性
@@ -405,15 +384,41 @@ assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','pri
 print('OK')
 "
 
-# 4. 逐通道 Recall
+# 4. 缓存隔离检查
+grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
+# 必须返回空
+
+# 5. eval 脚本 full=True 检查
+grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py
+# 必须返回空
+
+# 6. 逐通道 Recall
 python scripts/eval_channels.py
 
-# 5. 采样验证 MAP@12
+# 7. 采样验证 MAP@12
 python scripts/validate.py -n 5000 -r 10
 
-# 6. 全量验证买家 MAP@12
+# 8. 全量验证买家 MAP@12
 python scripts/validate.py --full
 ```
+
+---
+
+## 10. 规范体系说明
+
+本项目采用分层规范，避免单文件臃肿：
+
+| 层 | 文件 | 用途 |
+|----|------|------|
+| **L0 必读** | `CLAUDE.md` | 命令 + 骨架摘要 + P0 规则 + 域规范触发表 |
+| **L1 按需** | `docs/rules/` | 域规范（按 domain 分文件，增量积累） |
+| **L2 权威** | `docs/SPECIFICATION.md` | 本文档：完整骨架权威来源（概念、架构、管线、基线） |
+
+`docs/rules/` 结构：
+- `INDEX.md` — 域→文件映射速查
+- `data-integrity.md` — 双缓存隔离、泄漏机制 (R001-R004)
+- `performance.md` — 16GB 内存、chunk=15000、禁止模式 (R101-R109)
+- `code-patterns.md` — 通道权威来源、特征同步、实验结果留档 (R201-R205)
 
 ---
 
@@ -440,8 +445,25 @@ src/hm_recommender/
 ├── models/                             # TrainingSampleBuilder + LGBMRanker
 ├── evaluation/                         # 指标 (mapk, recall_at_k, ...)
 └── pipeline.py                         # _predict_loop, run_cross_validation
+
+docs/
+├── SPECIFICATION.md                    # 本文档：完整骨架
+├── RESULTS.md                          # 实验结果留档
+└── rules/
+    ├── INDEX.md                        # 规范索引
+    ├── data-integrity.md               # 数据完整性规则
+    ├── performance.md                  # 性能约束
+    └── code-patterns.md                # 编码模式规则
 ```
 
 ## Appendix B: experiment.py 通道定义
 
 `ChannelRegistry._CHANNEL_DEFS` 是**唯一权威来源**。修改 enabled/budget/weight 时 MUST 只修改此处。调参完成后 MUST 将结果同步到此文件。
+
+## Appendix C: 变更日志
+
+| 日期 | 版本 | 变更 | 来源 |
+|------|------|------|------|
+| 2026-06-09 | 3.0 | 三层规范体系重构：规则抽取到 docs/rules/，CLAUDE.md 改为 Mature 摘要模式 | spec-harness-starter |
+| 2026-06-07 | 2.1 | 共现时间加权 + 视觉增强体系 + 通道重排器 | 开发迭代 |
+| 2026-06-06 | 2.0 | 确定性修复 + 双缓存隔离 + 指标定义 | 基线修复 |

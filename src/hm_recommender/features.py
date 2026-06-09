@@ -52,6 +52,9 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._user_cat_df = None
         self._user_cat_flat_df = None  # 展平后 (customer_id, cat_col, cat_value, cnt)
         self._cat_cols = []
+        # 廉价特征重排 lookup 缓存
+        self._cheap_item_lookup = None
+        self._cheap_user_lookup = None
         # 季节特征
         self._item_season_df = None
         self._user_season_df = None
@@ -118,6 +121,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         obj._user_cat_df = None
         obj._user_cat_flat_df = None
         obj._cat_cols = []
+        obj._cheap_item_lookup = None
+        obj._cheap_user_lookup = None
         obj._item_season_df = None
         obj._user_season_df = None
         obj._user_season_div_df = None
@@ -733,8 +738,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         else:
             self._article_code_df = None
 
-        # 用户画像
-        if self._cust_profile_lookups:
+        # 用户画像 (from_cache 已直接构建 _cust_profile_df，跳过 dict 转换)
+        if self._cust_profile_df is None and self._cust_profile_lookups:
             first_col = list(self._cust_profile_lookups.keys())[0]
             cids = sorted(self._cust_profile_lookups[first_col].keys())
             cp_data = {"customer_id": pl.Series("customer_id", [str(c) for c in cids], dtype=pl.Utf8)}
@@ -1048,6 +1053,298 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if df is not None and batch_user_ids:
             df = df.filter(pl.col("customer_id").is_in(batch_user_ids))
         return df
+
+    def _build_cheap_lookups(self):
+        """一次性构建 item_lookup 和 user_lookup，供 build_cheap_features 使用。
+        数据来源均来自 FeatureStore 已加载的表，无需重建。
+        """
+        import time as _time
+        t0 = _time.time()
+
+        # ── item_lookup: article_id + 热度 + 价格 + 属性 + 类目内排名 ──
+        item_cols = {
+            "article_id": "article_id",
+            "item_sales_count": "global_pop",
+            "item_sales_30d": "recent_pop",
+            "item_days_since_first_sale": "item_days_since_first_sale",
+            "item_days_since_last": "item_days_since_last",
+        }
+        item_lookup = self._item_stats.select([
+            pl.col(k).alias(v) for k, v in item_cols.items()
+            if k in self._item_stats.columns
+        ]).with_columns(pl.col("article_id").cast(pl.Int32))
+
+        # median_price: 优先从 article_feat_df，否则从 article_price_df
+        if self._article_feat_df is not None and "_item_price" in self._article_feat_df.columns:
+            item_lookup = item_lookup.join(
+                self._article_feat_df.select([
+                    pl.col("article_id").cast(pl.Int32),
+                    pl.col("_item_price").alias("median_price"),
+                ]), on="article_id", how="left")
+        elif self._article_price_df is not None:
+            item_lookup = item_lookup.join(
+                self._article_price_df.select([
+                    pl.col("article_id").cast(pl.Int32),
+                    pl.col("_item_price").alias("median_price"),
+                ]), on="article_id", how="left")
+        else:
+            item_lookup = item_lookup.with_columns(pl.lit(0.0).cast(pl.Float32).alias("median_price"))
+
+        # 商品属性 (product_type_name, index_group_name, colour_group_name)
+        attr_cols = ["product_type_name", "index_group_name", "colour_group_name"]
+        if self._article_attr_df is not None:
+            avail = [c for c in attr_cols if c in self._article_attr_df.columns]
+            if avail:
+                item_lookup = item_lookup.join(
+                    self._article_attr_df.select(
+                        [pl.col("article_id").cast(pl.Int32)] + [pl.col(c) for c in avail]
+                    ), on="article_id", how="left")
+        for c in attr_cols:
+            if c not in item_lookup.columns:
+                item_lookup = item_lookup.with_columns(pl.lit("").cast(pl.Utf8).alias(c))
+
+        # 类目内排名: rank within product_type_name by global_pop desc
+        item_lookup = item_lookup.with_columns(
+            pl.col("global_pop").rank(descending=True, method="ordinal")
+            .over("product_type_name")
+            .cast(pl.Int32)
+            .alias("item_type_rank")
+        )
+
+        # 填默认值
+        item_lookup = item_lookup.with_columns([
+            pl.col("global_pop").fill_null(1).cast(pl.Int32),
+            pl.col("recent_pop").fill_null(0).cast(pl.Int32),
+            pl.col("median_price").fill_null(0.0).cast(pl.Float32),
+            pl.col("item_days_since_first_sale").fill_null(999).cast(pl.Int32),
+            pl.col("item_days_since_last").fill_null(999).cast(pl.Int32),
+            pl.col("product_type_name").fill_null(""),
+            pl.col("index_group_name").fill_null(""),
+            pl.col("colour_group_name").fill_null(""),
+            pl.col("item_type_rank").fill_null(999).cast(pl.Int32),
+        ])
+        self._cheap_item_lookup = item_lookup
+
+        # ── user_lookup: customer_id + 购买统计 + top_types ──
+        user_cols = {
+            "customer_id": "customer_id",
+            "user_item_count": "buy_count",
+            "user_days_active": "active_days",
+        }
+        user_lookup = self._user_stats.select([
+            pl.col(k).cast(pl.Utf8).alias(v) if k == "customer_id" else pl.col(k).alias(v)
+            for k, v in user_cols.items() if k in self._user_stats.columns
+        ])
+
+        # avg_price
+        if self._user_feat_df is not None and "_user_avg_price" in self._user_feat_df.columns:
+            user_lookup = user_lookup.join(
+                self._user_feat_df.select([
+                    pl.col("customer_id").cast(pl.Utf8),
+                    pl.col("_user_avg_price").alias("avg_price"),
+                ]), on="customer_id", how="left")
+        elif self._user_price_df is not None:
+            user_lookup = user_lookup.join(
+                self._user_price_df.select([
+                    pl.col("customer_id").cast(pl.Utf8),
+                    pl.col("_user_avg_price").alias("avg_price"),
+                ]), on="customer_id", how="left")
+        else:
+            user_lookup = user_lookup.with_columns(pl.lit(0.0).cast(pl.Float32).alias("avg_price"))
+
+        # unique_items: 从 user_item_dates parquet 用 lazy scan 计算
+        uidt_path = None
+        if hasattr(self, '_fs_paths') and "user_item_dates" in self._fs_paths:
+            uidt_path = self._fs_paths["user_item_dates"]
+        if uidt_path:
+            unique_items = (
+                pl.scan_parquet(uidt_path)
+                .group_by("customer_id")
+                .agg(pl.col("article_id").n_unique().alias("unique_items"))
+                .collect()
+            )
+            user_lookup = user_lookup.join(unique_items, on="customer_id", how="left")
+        elif self._user_item_dates_df is not None:
+            unique_items = (
+                self._user_item_dates_df
+                .group_by("customer_id")
+                .agg(pl.col("article_id").n_unique().alias("unique_items"))
+            )
+            user_lookup = user_lookup.join(unique_items, on="customer_id", how="left")
+        if "unique_items" not in user_lookup.columns:
+            user_lookup = user_lookup.with_columns(pl.lit(1).cast(pl.Int32).alias("unique_items"))
+
+        # top_types / top_affinities: 从 user_cat_flat_df 取 product_type_name
+        if self._user_cat_flat_df is not None and self._user_cat_flat_df.height > 0:
+            type_hist = self._user_cat_flat_df.filter(pl.col("cat_col") == "product_type_name")
+            if type_hist.height > 0:
+                user_total = type_hist.group_by("customer_id").agg(
+                    pl.col("cnt").sum().alias("_total"))
+                type_pref = (
+                    type_hist.join(user_total, on="customer_id")
+                    .with_columns((pl.col("cnt").cast(pl.Float32)
+                                   / pl.col("_total").cast(pl.Float32)).alias("affinity"))
+                    .sort(["customer_id", "cnt"], descending=[False, True])
+                    .group_by("customer_id")
+                    .agg([
+                        pl.col("cat_value").head(5).alias("top_types"),
+                        pl.col("affinity").head(5).alias("top_affinities"),
+                    ])
+                )
+                user_lookup = user_lookup.join(type_pref, on="customer_id", how="left")
+
+        if "top_types" not in user_lookup.columns:
+            user_lookup = user_lookup.with_columns([
+                pl.lit([]).alias("top_types"),
+                pl.lit([]).alias("top_affinities"),
+            ])
+
+        # 填默认值
+        user_lookup = user_lookup.with_columns([
+            pl.col("buy_count").fill_null(1).cast(pl.Int32),
+            pl.col("active_days").fill_null(0).cast(pl.Int32),
+            pl.col("avg_price").fill_null(0.0).cast(pl.Float32),
+            pl.col("unique_items").fill_null(1).cast(pl.Int32),
+        ])
+        self._cheap_user_lookup = user_lookup
+
+        logger.info(f"  Cheap lookups: item={item_lookup.height:,} user={user_lookup.height:,}"
+                    f" ({_time.time()-t0:.1f}s)")
+
+    @staticmethod
+    def _compute_cheap_features(n, rank_arr, gpop, rpop, median_p, item_age_days,
+                                 item_rec_days, ptype, idxgrp, colour, buy_cnt,
+                                 active_d, avg_p, unique_i, top_types, top_aff,
+                                 type_rank_col):
+        """核心 19 特征计算（纯 numpy，与 apply_reranker.py 对齐）"""
+        feats = np.empty((n, 19), dtype=np.float32)
+
+        feats[:, 0] = rank_arr / 300.0
+        feats[:, 1] = 1.0 / (rank_arr + 1.0)
+        feats[:, 2] = np.log1p(gpop)
+        feats[:, 3] = np.log1p(rpop)
+        trend_ratio = np.divide(rpop, np.maximum(gpop, 1.0))
+        feats[:, 4] = trend_ratio
+
+        feats[:, 5] = np.minimum(item_age_days, 365.0)
+        feats[:, 6] = np.minimum(item_rec_days, 365.0)
+
+        feats[:, 7] = np.log1p(buy_cnt)
+        feats[:, 8] = np.log1p(unique_i)
+        feats[:, 9] = np.minimum(active_d, 365.0)
+        feats[:, 16] = np.log1p(np.maximum(avg_p, 1.0))
+
+        u_price = np.maximum(avg_p, 1.0)
+        price_ratio = np.divide(median_p, np.maximum(u_price, 1e-6))
+        feats[:, 15] = 1.0 / (1.0 + np.abs(np.log(np.maximum(price_ratio, 1e-6))))
+
+        main_groups = {"Ladieswear", "Menswear", "Baby/Children", "Divided"}
+        basic_colours = {"Black", "White", "Grey", "Navy", "Blue"}
+        feats[:, 13] = np.array([g in main_groups for g in idxgrp], dtype=np.float32)
+        feats[:, 14] = np.array([c in basic_colours for c in colour], dtype=np.float32)
+        feats[:, 17] = 1.0 / np.maximum(type_rank_col, 1.0)
+
+        for i in range(n):
+            p = ptype[i] if ptype[i] is not None else ""
+            tt = list(top_types[i]) if top_types[i] is not None else []
+            if p in tt:
+                feats[i, 10] = 1.0
+                pos = tt.index(p)
+                feats[i, 11] = float(pos + 1)
+                aff_list = list(top_aff[i]) if top_aff[i] is not None else []
+                feats[i, 12] = float(aff_list[pos]) if pos < len(aff_list) else 0.0
+            else:
+                feats[i, 10] = 0.0
+                feats[i, 11] = 6.0
+                feats[i, 12] = 0.0
+            feats[i, 18] = trend_ratio[i] * feats[i, 10]
+
+        return feats
+
+    def _extract_cheap_arrays(self, pairs):
+        """从 joined pairs DataFrame 提取 numpy 数组"""
+        return (
+            pairs["global_pop"].to_numpy().astype(np.float32),
+            pairs["recent_pop"].to_numpy().astype(np.float32),
+            pairs["median_price"].to_numpy().astype(np.float32),
+            pairs["item_days_since_first_sale"].to_numpy().astype(np.float32),
+            pairs["item_days_since_last"].to_numpy().astype(np.float32),
+            pairs["product_type_name"].to_numpy(),
+            pairs["index_group_name"].to_numpy(),
+            pairs["colour_group_name"].to_numpy(),
+            pairs["buy_count"].to_numpy().astype(np.float32),
+            pairs["active_days"].to_numpy().astype(np.float32),
+            pairs["avg_price"].to_numpy().astype(np.float32),
+            pairs["unique_items"].to_numpy().astype(np.float32),
+            pairs["top_types"].to_numpy(),
+            pairs["top_affinities"].to_numpy(),
+            pairs["item_type_rank"].to_numpy().astype(np.float32),
+        )
+
+    def build_cheap_features(self, pairs_df, recall_meta=None):
+        """计算 19 廉价特征，供逐通道重排器打分。
+
+        特征语义与 apply_reranker.py 完全对齐，数据源改用 FeatureStore 预计算表。
+        返回 (n_pairs, 19) float32 numpy 数组 + channels 列表。
+        """
+        if self._cheap_item_lookup is None:
+            self._build_cheap_lookups()
+
+        pairs = pairs_df.select([
+            pl.col("customer_id").cast(pl.Utf8),
+            pl.col("article_id").cast(pl.Int32),
+        ])
+        n = len(pairs)
+
+        pairs = pairs.join(self._cheap_item_lookup, on="article_id", how="left")
+        pairs = pairs.join(self._cheap_user_lookup, on="customer_id", how="left")
+
+        # 提取 recall_meta 中的 channel 和 channel_rank（Polars join 替代逐行循环）
+        if recall_meta is not None:
+            meta_rows = []
+            for uid_str, items in recall_meta.items():
+                for aid_int, info in items.items():
+                    meta_rows.append({
+                        "customer_id": uid_str,
+                        "article_id": int(aid_int),
+                        "_ch": info.get("channel", ""),
+                        "_cr": info.get("channel_rank", info.get("rank", 0)),
+                    })
+            meta_df = pl.DataFrame(meta_rows)
+            pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
+            channels = pairs["_ch"].fill_null("").to_list()
+            channel_ranks = pairs["_cr"].fill_null(0).to_numpy().astype(np.float32)
+            pairs = pairs.drop(["_ch", "_cr"])
+        else:
+            channels = [""] * n
+            channel_ranks = np.zeros(n, dtype=np.float32)
+
+        arrs = self._extract_cheap_arrays(pairs)
+        feats = self._compute_cheap_features(n, channel_ranks, *arrs)
+
+        return feats, channels
+
+    def build_cheap_features_for_channel(self, pairs_df, ranks):
+        """计算 19 廉价特征（逐通道重排专用，无需 recall_meta）。
+
+        ranks: 长度 n 的数组，商品在通道内的原始排名（0-indexed）。
+        返回 (n, 19) float32 numpy 数组。
+        """
+        if self._cheap_item_lookup is None:
+            self._build_cheap_lookups()
+
+        pairs = pairs_df.select([
+            pl.col("customer_id").cast(pl.Utf8),
+            pl.col("article_id").cast(pl.Int32),
+        ])
+        n = len(pairs)
+
+        pairs = pairs.join(self._cheap_item_lookup, on="article_id", how="left")
+        pairs = pairs.join(self._cheap_user_lookup, on="customer_id", how="left")
+
+        rank_arr = np.asarray(ranks, dtype=np.float32)
+        arrs = self._extract_cheap_arrays(pairs)
+        return self._compute_cheap_features(n, rank_arr, *arrs)
 
     def build_pair_features(self, pairs_df: pl.DataFrame, recall_meta: dict | None = None) -> pl.DataFrame:
         """从 (customer_id, article_id) 对构建特征矩阵（纯 join，零 map_elements）
@@ -1700,12 +1997,30 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         cp_lookups_path = os.path.join(store_dir, "cust_profile_lookups.parquet")
         self._cust_profile_lookups = {}
         if os.path.exists(cp_lookups_path):
-            cp_df = pl.read_parquet(cp_lookups_path)
-            for col in cp_df.columns:
-                if col != "customer_id":
-                    self._cust_profile_lookups[col] = dict(
-                        zip(cp_df["customer_id"].to_list(), cp_df[col].to_list())
+            # 直接构建 _cust_profile_df，跳过 137 万条目 dict (R102/R105)
+            cp_raw = pl.read_parquet(cp_lookups_path)
+            cp_data = {"customer_id": cp_raw["customer_id"].cast(pl.Utf8)}
+            for col in ["age", "FN", "Active"]:
+                if col in cp_raw.columns:
+                    s = cp_raw[col].cast(pl.Utf8)
+                    if col == "age":
+                        cp_data[f"user_{col}"] = (
+                            s.replace("", str(self._cust_age_median))
+                            .cast(pl.Float64).cast(pl.Float32)
+                        )
+                    else:
+                        cp_data[f"user_{col}"] = (
+                            s.replace("", "0").cast(pl.Int64).cast(pl.Int8)
+                        )
+            for col, code_map in self._cust_code_map.items():
+                if col in cp_raw.columns:
+                    vals = list(code_map.keys())
+                    cp_data[f"{col}_code"] = (
+                        cp_raw[col].cast(pl.Utf8)
+                        .replace(vals, [code_map[k] for k in vals])
+                        .fill_null(-1).cast(pl.Int16)
                     )
+            self._cust_profile_df = pl.DataFrame(cp_data)
         ref = misc.get("ref_date")
         self._ref_date = ref  # Keep as string for reference
 

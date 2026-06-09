@@ -31,7 +31,7 @@ class TrainingSampleBuilder:
         self.min_neg = min_neg
         self.max_neg = max_neg
 
-    def build(self, user_sample_frac=None, save_path=None, chunk_users=30000,
+    def build(self, user_sample_frac=None, save_path=None, chunk_users=15000,
               cached_cands=None, cached_meta=None, cands_lazy=None, meta_lazy=None):
         """分块构造训练样本。
 

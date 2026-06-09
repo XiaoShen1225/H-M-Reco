@@ -1,6 +1,22 @@
+## 语言规范
+
+所有沟通、文档、注释使用中文。代码标识符使用英文。
+
+## 通用原则
+
+- **规范自检**：完成工作后 MUST 先对照 `docs/SPECIFICATION.md` 和 `docs/rules/` 自检规复合规性，然后 `git commit` 提交
+- **先检后交**：未通过规范检查的变更不得提交
+- **不创建非必要文档**：不创建 README/md 文档除非用户明确要求
+
 ## 项目架构
 
-权威规范文档：`docs/SPECIFICATION.md` — 所有概念、指标、脚本、通道、性能规则的唯一权威来源。以下是最关键的规则摘要，完整版见 spec。
+权威规范文档：`docs/SPECIFICATION.md` — 所有概念、指标、脚本、通道、性能规则的唯一权威来源。
+
+| 层 | 权威来源 | 说明 |
+|----|---------|------|
+| 核心概念/基线 | `docs/SPECIFICATION.md` | 术语、架构、管线、指标的完整定义 |
+| 域规则 | `docs/rules/` | 按域组织的规则和模式（data-integrity / performance / code-patterns） |
+| 本文件 | `CLAUDE.md` | 命令 + 摘要 + P0 规则 + 触发表 |
 
 ## 核心概念速查
 
@@ -10,96 +26,135 @@
 | 验证期买家 | ~75,481 | 数据最后 7 天有购买的用户 |
 | 验证期 | 最后 7 天 | `t_dat >= max_date - 7 days` |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
-| MAP@12 基线 | ~0.0286 | 5 seed × 5000 验证期买家采样均值 |
+| MAP@12 基线 | ~0.0286 | 5 seed × 5000 验证期买家采样均值（旧基线）|
+| MAP@12 当前最佳 | ~0.0367 | v8 权重 + 共现时间加权 + 组内打乱修复, best_iteration=706 |
 | Recall@300 | ~28% | 8 通道融合在全体验证期买家上的召回 (cooccurrence 已提升至 12.25%) |
-| best_iteration | 626 | lr=0.011252, 共识 rank, 15000 chunk |
+| best_iteration | 706 | lr=0.011252, 共识 rank, 15000 chunk |
 
 **关键边界**：MAP@12 只在验证期买家上计算（有 GT）。非验证期买家**无法评估 MAP**，只能做冷启动填充。
 
-详见 spec §1-2。
+详见 `docs/SPECIFICATION.md` §1-2。
 
-## 双缓存模式（最高优先级）
+## 命令
 
-| 模式 | 目录 | 数据 | 用途 |
-|------|------|------|------|
-| eval | `output/cache/` | history=最后7天之前, valid=最后7天 | 评估、调参、实验 |
-| production | `output/cache_full/` | 全量数据（无切分） | Kaggle 提交 |
+| 命令 | 功能 |
+|------|------|
+| `python scripts/eval_channels.py` | 逐通道 Recall@100/300 评估 |
+| `python scripts/validate.py -n 5000 -r 10` | MAP@12 采样验证 |
+| `python scripts/validate.py --full` | 全体验证期买家 MAP@12 |
+| `python scripts/train.py` | 训练 LightGBM 排序模型 |
+| `python scripts/run_recall.py` | 构建融合召回缓存 |
+| `python scripts/prepare_features.py` | 重建 Feature Store |
+| `python scripts/predict.py -n 5000` | 评估模式预测 |
+| `python scripts/predict.py --full` | Kaggle Submission 生成 |
 
-### 硬性规则
+## 域规范触发表
 
-1. **eval 脚本 MUST 只读 `cache/`，full 脚本 MUST 只读 `cache_full/`**。交叉→数据泄漏→全部指标无效。
-2. `eval_channels.py`、`tune_recall.py`、`validate.py`、`ab_sample.py`、`feat_shap_audit.py` 禁止使用 `full=True`
-3. `cache_full/` 仅用于：`predict.py --full`、`run_recall.py --full`、`train.py --full`
-4. 修改通道代码后，必须先重建 eval 缓存再评估
+| 你在做什么 | MUST 先读 |
+|-----------|----------|
+| 修改数据/缓存/存储/评估脚本 | `docs/rules/data-integrity.md` |
+| 修改热路径/数据处理循环/特征构建 | `docs/rules/performance.md` |
+| 修改通道/特征/训练/融合/实验 | `docs/rules/code-patterns.md` |
+| 概念/指标/基线有疑问 | `docs/SPECIFICATION.md` |
+| 规范全貌 | `docs/rules/INDEX.md` |
 
-详见 spec §3 了解每种泄漏机制。
+## P0 规则（最高优先级 — 违反导致不可逆损害）
 
-## 通道管理
+### 数据完整性
 
-活跃通道（8 个）：rule, price_range, profile, repurchase, cooccurrence, item2vec, trending, complement
+> **R001 — 双缓存隔离**：eval 脚本 MUST 只读 `output/cache/`，full 脚本 MUST 只读 `output/cache_full/`。两者永不可交叉。交叉 → 数据泄漏 → 全部指标无效。
+> → 详见 `docs/rules/data-integrity.md`
 
-视觉基础设施：ViT-B/16 + FAISS 已部署为 VisualSimilarityService 共享单例，注入 cooccurrence (视觉边填补, +83% R@300) 和 FeatureBuilder (3 个视觉相似度排序特征)
+> **R002-R004**：eval 脚本禁止 `full=True`、cache_full 仅白名单脚本可用、通道变更后 MUST 重建缓存。
+> → 详见 `docs/rules/data-integrity.md`
 
-已弃用（`enabled: False`）：ALS, Two-Tower, Content, Geo, SVD, item_attribute, global_hot
+### 性能
 
-**`experiment.py` → `ChannelRegistry._CHANNEL_DEFS` 是通道启用/权重/budget 的唯一权威来源。**
+> **R101 — 峰值内存 ≤ 12GB**：系统 16GB，`chunk_users=15000`。30000 OOM，5000 偏慢。
+> → 详见 `docs/rules/performance.md`
 
-`MultiRecallFusion.from_channel_caches()` 会加载目录下**所有** `.parquet` 文件。必须传入 `budgets`/`weights` 参数来过滤。
+> **R102-R108 — 7 条禁止模式**：大列 to_list()、字符串排序、全量 join 后分批、dict 存 137 万用户、list-of-tuples 构建 DF、累积 chunk 结果、字符串列 to_list() 传 Polars。
+> → 详见 `docs/rules/performance.md`
 
-详见 spec §5。
+> **R109 — 热路径禁止 streaming=True**：Polars 1.41.2 哈希 join 非确定性。`features.py` 热路径已修复。`_precompute()` 不受影响。
+> → 详见 `docs/rules/performance.md`
 
-## 指标定义速查
+### 编码模式
 
-| 指标 | 在哪些用户上 | 分母 | 缺失处理 |
-|------|-------------|------|---------|
-| `mapk()` | actual 字典的**所有** key | `|actual_users|`，单人分母 `min(|GT|, 12)` | AP=0 拉低均值 |
-| `recall_at_k()` | actual 字典的**所有** key | 单人 `|GT_u|` | 召回=0 拉低均值 |
-| `eval_channels.py` R@300 | 全体验证期买家 (~75K) | 单人 `|GT_u|` | 无候选→0 |
-| `validate.py` MAP@12 | 抽样验证期买家 | 单人 `min(|GT|, 12)` | 无预测→0 |
+> **R201 — 通道定义唯一来源**：`experiment.py` → `_CHANNEL_DEFS` 是通道启用/权重/budget 的**唯一权威来源**。
+> → 详见 `docs/rules/code-patterns.md`
 
-关键：MAP 和 Recall 的**分母是用户的全部真实购买**，不是候选池中的 GT 数。
+> **R205 — 实验结果 MUST 留档**：每次产出实验结果 MUST 追加到 `docs/RESULTS.md`，按时间倒序，含命令、指标、结论。不丢失任何实验记录。
+> → 详见 `docs/rules/code-patterns.md`
 
-详见 spec §2。
+## 验证门禁
 
-## 内存性能约束
+```bash
+# 1. 缓存完整性
+ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence,item2vec,complement}.parquet
 
-系统总内存 16GB，峰值 MUST ≤ 12GB。`chunk_users=15000`（30000 OOM，5000 偏慢）。
+# 2. 通道导入
+python -c "from hm_recommender.recall import *"
 
-禁止模式（详见 spec §7）：
-1. 大列 (>100K) 全量 `to_list()`
-2. Polars 对字符串列排序
-3. 大表全量 join 后分批
-4. Python dict 存 137万用户
-5. list-of-tuples 构建 DataFrame
-6. 累积 chunk 结果到 list
-7. 字符串列 `to_list()` 后传给 Polars
+# 3. 仅启用 8 个活跃通道
+python -c "
+from hm_recommender.experiment import ChannelRegistry
+r = ChannelRegistry()
+assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','price_range','profile','repurchase','rule','trending']
+print('OK')
+"
 
-## Polars 确定性约束
+# 4. 缓存隔离检查
+grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
+# 必须返回空
 
-**`collect(streaming=True)` 哈希 join 非确定性** — 热路径上禁止 streaming。`features.py:1116` 已修复。缓存构建脚本中的 streaming 不受影响。
+# 5. eval 脚本 full=True 检查
+grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py
+# 必须返回空
 
-详见 spec §7.3。
+# 6. 逐通道 Recall
+python scripts/eval_channels.py
 
-## 特征工程规范
+# 7. 采样验证 MAP@12
+python scripts/validate.py -n 5000 -r 10
 
-Feature Store 重建步骤：`prepare_features.py → output/cache/features/`
+# 8. 全量验证买家 MAP@12
+python scripts/validate.py --full
+```
 
-添加/删除特征时 MUST：
-1. 修改 `_precompute()` 或 `build_pair_features()`
-2. 同步更新 `_build_feature_names()` 中的特征名列表
-3. 同步更新 `config.py` `DROPPED_FEATURES`（如需排除）
-4. 重建 Feature Store
-5. 重新训练模型
+详见 `docs/SPECIFICATION.md` §10。
 
-详见 spec §9。
+## Agent 角色指南
 
-## 共现通道
+| 角色 | 用途 | 触发 |
+|------|------|------|
+| Claude Code（默认） | 全权开发 | 直接指令 |
+| `manager` | 方案/分析，不写代码 | 需求分析、技术决策 |
+| `lead-dev` | 核心逻辑实现 | 复杂业务逻辑 |
+| `Explore` | 代码库探索 | 跨文件搜索 |
 
-时间加权 Jaccard (`CooccurrenceRecall`, λ=0.02, 半衰期 ~35 天), numba 加速。
-视觉相似度边仅填充 Jaccard 不足的槽位，权重 0.005（远低于 Jaccard 正常值）。
+## 自进化机制
 
-## 项目开发规则
+**Spec 是活体文档。CLAUDE.md 是摘要，SPECIFICATION.md 是骨架权威，rules/ 是规范积累。**
 
-- 不要创建 README/md 文档除非明确要求
-- **发现新规则/约束/bug 后，MUST 同步更新 `docs/SPECIFICATION.md`（权威）和 `CLAUDE.md`（摘要）**，不得仅记录在 memory 中
-- 所有指标/概念有疑问时，MUST 先查 `docs/SPECIFICATION.md`
+Agent 遇到以下情况时，MUST 主动提出 spec 更新：
+
+| 触发条件 | 目标文件 |
+|---------|---------|
+| 新约束/规则 | `docs/rules/<domain>.md` |
+| 新概念/基线/指标 | `docs/SPECIFICATION.md` |
+| P0 级别风险 | 以上两者 + 同步 `CLAUDE.md` 摘要 |
+
+**提出格式**：
+```
+📋 Spec 更新建议
+域：[data-integrity / performance / code-patterns]
+发现：[具体发现]
+建议写入：docs/rules/<domain>.md（或 docs/SPECIFICATION.md 如果是骨架层变更）
+内容：[具体的修改文本]
+原因：[为什么重要]
+是否采纳？
+```
+
+**流程**：Agent 提出 → 用户确认 → Agent 写入对应文件 → 必要时同步 CLAUDE.md。
+**原则**：不默默修改 spec；新增规则必须归属到域；用户拒绝则接受，不坚持。

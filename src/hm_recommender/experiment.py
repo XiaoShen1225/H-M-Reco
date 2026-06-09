@@ -28,7 +28,7 @@ class ChannelRegistry:
 
     使用方式:
         registry = ChannelRegistry()
-        registry.disable(["content", "svd"])
+        registry.disable(["content", "visual"])
         channels = registry.build_all(articles, history, user_idx, customers)
         fusion = registry.build_fusion(channels, history)
 
