@@ -1,7 +1,7 @@
 """
 应用通道内重排器 — 加载训练好的 LightGBM 模型，重排通道 parquet
 
-用法: python scripts/recall_channels/apply_reranker.py [--channel rule] [--all]
+用法: python scripts/recall_channels/apply_reranker.py [--channel rule] [--all] [--full]
 
 性能规范: 遵循 hm-performance-rules (规则 #9, #10, #11)
   - 规则 #9: 禁止 .to_list() 大列 → categorical + to_physical()
@@ -26,9 +26,10 @@ import argparse
 parser = argparse.ArgumentParser()
 parser.add_argument("--channel", "-c", default=None, help="单个通道名")
 parser.add_argument("--all", action="store_true", help="全部活跃通道")
+parser.add_argument("--full", action="store_true", help="生产模式: 操作 cache_full/")
 args = parser.parse_args()
 
-cache_dir = get_cache_dirs(full=False)
+cache_dir = get_cache_dirs(full=args.full)
 CHANNEL_CACHE = cache_dir["channel_cache_dir"]
 MODEL_DIR = os.path.join(cache_dir["channel_state_dir"], "reranker")
 

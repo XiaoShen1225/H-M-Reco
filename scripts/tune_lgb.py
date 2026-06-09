@@ -19,13 +19,13 @@ from datetime import timedelta
 
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, RANDOM_SEED, LGB_NUM_ROUNDS, LGB_EARLY_STOPPING,
-    DROPPED_FEATURES, ensure_output_dir,
+    DROPPED_FEATURES, ensure_output_dir, TRAIN_CHUNK_USERS, VISUAL_BACKBONE,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
 from hm_recommender.pipeline import _simple_holdout_split
-from hm_recommender.recall import MultiRecallFusion
+from hm_recommender.recall import MultiRecallFusion, UserIndex
 from hm_recommender.experiment import ChannelRegistry
 
 
@@ -67,7 +67,13 @@ def prepare_data(sample_frac):
     v_clean = tc.transform(valid, filter_price=False)
 
     print("加载 Feature Store ...")
-    feat_builder = FeatureBuilder.from_cache(feat_store_dir, a_clean, c_clean, h_clean)
+    from hm_recommender.recall.visual_sim import get_visual_service
+    visual_svc = get_visual_service(
+        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
+    user_idx = UserIndex(h_clean)
+    feat_builder = FeatureBuilder.from_cache(
+        feat_store_dir, a_clean, c_clean, h_clean,
+        visual_sim_service=visual_svc, user_index=user_idx)
 
     print("加载召回融合 ...")
     registry = ChannelRegistry()
@@ -77,7 +83,7 @@ def prepare_data(sample_frac):
 
     print("构造训练样本 ...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build(chunk_users=15000)
+    samples = sample_builder.build(chunk_users=TRAIN_CHUNK_USERS)
     train_df, valid_df = _simple_holdout_split(samples, valid)
     del samples
     gc.collect()

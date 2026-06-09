@@ -937,8 +937,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         ])
         names += sorted(["item_sales_temporal_decay", "price_log_deviation"])
         names += sorted(self._recall_feature_names)
-        if self._visual_feature_names:
-            names += sorted(self._visual_feature_names)
+        # 视觉特征始终包含 — 模型训练时有，无视觉服务时填零
+        names += sorted(["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"])
         names += sorted(["is_repurchase", "days_since_last_purchase_norm"])
         if self._cat_cols:
             names += sorted([f"user_bought_{c}" for c in self._cat_cols])

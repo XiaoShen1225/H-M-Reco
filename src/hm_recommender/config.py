@@ -89,6 +89,7 @@ DROPPED_FEATURES = {
 # ── 训练参数 ──────────────────────────────────────────
 LGB_NUM_ROUNDS = 1000
 LGB_EARLY_STOPPING = 30
+TRAIN_CHUNK_USERS = 15000  # 训练阶段每块用户数 (30000 OOM, 5000 偏慢)
 MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")
 
 # ── 离线预处理中间产物 ──────────────────────────────────
@@ -154,8 +155,9 @@ def ensure_output_dir():
         pathlib.Path(d["channel_state_dir"]).mkdir(parents=True, exist_ok=True)
 
 
-def save_version_meta(extra=None):
+def save_version_meta(extra=None, full=False):
     """保存版本元数据到缓存目录"""
+    path = str(pathlib.Path(get_cache_dirs(full=full)["cache_dir"]) / "version_meta.json")
     meta = {
         "pipeline_version": PIPELINE_VERSION,
         "created_at": datetime.datetime.now().isoformat(),
@@ -163,16 +165,17 @@ def save_version_meta(extra=None):
     }
     if extra:
         meta.update(extra)
-    with open(VERSION_META_PATH, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     return meta
 
 
-def load_version_meta():
+def load_version_meta(full=False):
     """加载版本元数据，缓存失效时返回 None"""
-    if not os.path.exists(VERSION_META_PATH):
+    path = str(pathlib.Path(get_cache_dirs(full=full)["cache_dir"]) / "version_meta.json")
+    if not os.path.exists(path):
         return None
-    with open(VERSION_META_PATH, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 

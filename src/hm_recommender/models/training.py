@@ -12,7 +12,7 @@ import time
 import pathlib
 import numpy as np
 import polars as pl
-from ..config import NEG_SAMPLING_RATIO, NEG_MIN_PER_USER, MAX_NEG_PER_USER, RANDOM_SEED
+from ..config import NEG_SAMPLING_RATIO, NEG_MIN_PER_USER, MAX_NEG_PER_USER, RANDOM_SEED, TRAIN_CHUNK_USERS
 from ..evaluation.metrics import ground_truth_from_transactions
 from ..utils import get_logger
 
@@ -31,7 +31,7 @@ class TrainingSampleBuilder:
         self.min_neg = min_neg
         self.max_neg = max_neg
 
-    def build(self, user_sample_frac=None, save_path=None, chunk_users=15000,
+    def build(self, user_sample_frac=None, save_path=None, chunk_users=TRAIN_CHUNK_USERS,
               cached_cands=None, cached_meta=None, cands_lazy=None, meta_lazy=None):
         """分块构造训练样本。
 

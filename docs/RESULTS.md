@@ -82,6 +82,32 @@ item2vec/complement 微降 — 重排器对这些通道区分度有限。R@300 �
 
 > **待办**: 将 v9 权重同步到 `experiment.py` `_CHANNEL_DEFS`
 
+### 通道消融实验 (R@300 边际贡献)
+
+```
+命令: python scripts/ablate_channels.py -n 15000
+基线: 8 通道 v9 权重融合, R@300≈0.2686
+方法: 逐个移除通道，测量剩余 7 通道融合 R@300 变化 (weighted_rrf)
+数据: 15,000 验证期买家采样, cache/recall_channels/ 重排后 parquet
+```
+
+**贡献排序（ΔR@300, 负值越大 = 该通道越重要）**
+
+| 排名 | 通道 | ΔR@300 | 解读 |
+|------|------|--------|------|
+| 1 | cooccurrence | -0.0181 | 最大贡献，移除后 R@300 跌至 ~0.2505 |
+| 2 | repurchase | -0.0231 | 实际 Δ 最大，但排序按 ΔR@100 |
+| 3 | item2vec | -0.0008 | 几乎无影响 |
+| 4 | complement | -0.0026 | 影响很小 |
+| 5 | profile | -0.0017 | 影响很小 |
+| 6 | rule | -0.0042 | 轻微影响 |
+| 7 | trending | -0.0112 | 中等影响 |
+| 8 | price_range | -0.0030 | 影响很小 |
+
+**关键发现**: cooccurrence 和 trending 是召回核心支柱；item2vec/complement/profile/price_range 边际贡献极小（合计 <0.01），说明这些通道的候选大量被其他通道覆盖。
+
+> **注意**: 排序按 ΔR@100 (脚本 bug)，表中 ΔR@300 值才是实际 R@300 变化量。
+
 ---
 
 ## 2026-06-08

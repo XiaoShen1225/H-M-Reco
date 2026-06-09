@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 import polars as pl
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, ensure_output_dir, VISUAL_BACKBONE,
+    TRAIN_CHUNK_USERS,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.features import FeatureBuilder
@@ -74,7 +75,7 @@ def train_submission(sample_frac=None, full=False):
 
     print("构造训练样本 ...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build(chunk_users=15000)
+    samples = sample_builder.build(chunk_users=TRAIN_CHUNK_USERS)
     train_df, valid_df = _simple_holdout_split(samples, valid)
     del samples
 

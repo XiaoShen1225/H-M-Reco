@@ -9,6 +9,7 @@ import polars as pl
 from .config import (
     RANDOM_SEED, TOP_K, OUTPUT_DIR, FEAT_STORE_DIR, RECALL_CACHE_DIR,
     MODEL_PATH, ensure_output_dir, VISUAL_BACKBONE, get_cache_dirs,
+    TRAIN_CHUNK_USERS,
 )
 from .data import load_data, split_train_valid, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from .recall import (
@@ -441,7 +442,7 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         t_samples = time.time()
         samples = sample_builder.build(
             user_sample_frac=0.1 if sample_frac else None,
-            cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=15000)
+            cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=TRAIN_CHUNK_USERS)
         logger.info(f"  样本构建: {time.time()-t_samples:.1f}s")
 
         # ── 时间维度训练/验证切分 ──
@@ -640,7 +641,7 @@ def generate_submission(articles: pl.DataFrame, customers: pl.DataFrame, transac
 
     logger.info("  构造训练样本 + 训练 LightGBM...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=15000)
+    samples = sample_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=TRAIN_CHUNK_USERS)
     train_df, valid_df = _simple_holdout_split(samples, valid)
     del samples
     gc.collect()
