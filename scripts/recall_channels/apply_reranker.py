@@ -174,6 +174,10 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
     if not os.path.exists(parquet_path):
         return ch, f"跳过: parquet 不存在 ({parquet_path})"
 
+    backup_path = parquet_path.replace(".parquet", "_orig.parquet")
+    if os.path.exists(backup_path):
+        return ch, "跳过: 已重排 (备份存在)"
+
     t0 = time.time()
 
     # ── 规则 #9: 用 categorical 获取 int uid ──
