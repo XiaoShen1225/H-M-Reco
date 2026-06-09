@@ -1738,6 +1738,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 pl.Series("vis_sim_top3_mean", vis_top3),
                 pl.Series("vis_sim_latest", vis_latest),
             ])
+        else:
+            # 视觉服务不可用时填零，兼容使用视觉特征训练的模型
+            pairs = pairs.with_columns([
+                pl.lit(0.0).cast(pl.Float32).alias("vis_sim_max"),
+                pl.lit(0.0).cast(pl.Float32).alias("vis_sim_top3_mean"),
+                pl.lit(0.0).cast(pl.Float32).alias("vis_sim_latest"),
+            ])
 
         # ── 复购特征 (Feature Store 按需加载) ──
         ref_date = self._ref_date
