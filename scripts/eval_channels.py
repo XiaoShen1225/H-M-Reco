@@ -27,6 +27,7 @@ del trans, v; gc.collect()
 print(f"  GT users: {len(gt_users):,}")
 
 from hm_recommender.experiment import ChannelRegistry
+from hm_recommender.recall.fusion import MultiRecallFusion
 enabled = set(ChannelRegistry().enabled_names())
 
 for f in sorted(os.listdir(cache_dir)):
@@ -44,3 +45,21 @@ for f in sorted(os.listdir(cache_dir)):
     avg = sum(len(v) for v in cands.values()) / max(len(cands), 1)
     print(f"  R@100={r100:.4f}  R@300={r300:.4f}  avg={avg:.0f}/user  n_users={len(cands):,}")
     del cands; gc.collect()
+
+# ── 融合召回评估 ──
+print(f"\n{'='*50}")
+print("融合召回评估 (MultiRecallFusion)")
+registry = ChannelRegistry()
+budgets = registry.get_budgets()
+weights = registry.get_weights()
+
+fusion = MultiRecallFusion.from_channel_caches(
+    cache_dir, budgets=budgets, weights=weights, track_meta=True)
+
+print("  运行融合召回 ...")
+fused = fusion.recall_many(gt_users, parallel=True)
+r100 = recall_at_k(gt, fused, k=100)
+r300 = recall_at_k(gt, fused, k=300)
+avg = sum(len(v) for v in fused.values()) / max(len(fused), 1)
+print(f"  R@100={r100:.4f}  R@300={r300:.4f}  avg={avg:.0f}/user  n_users={len(fused):,}")
+del fusion, fused; gc.collect()
