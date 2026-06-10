@@ -13,7 +13,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(BASE, "src"))
 
 from hm_recommender.config import get_cache_dirs
-from hm_recommender.data.loader import load_data
+from hm_recommender.data.loader import load_data, build_user_id_mapping, convert_customer_ids
 from hm_recommender.experiment import ChannelRegistry
 from datetime import timedelta
 import polars as pl
@@ -50,6 +50,9 @@ else:
 # ═══════════════════════════════════════════════
 print("加载数据 ...")
 articles, customers, trans = load_data()
+# ── customer_id Utf8→Int32 ──
+int_to_str, str_to_int = build_user_id_mapping(customers)
+trans = convert_customer_ids(trans, str_to_int)
 md = trans["t_dat"].max()
 v_start = md - timedelta(days=7)
 history = trans.filter(pl.col("t_dat") < v_start)
@@ -115,7 +118,7 @@ user_hist_agg = history.group_by("customer_id").agg([
 ])
 
 user_features = user_hist_agg.with_columns([
-    pl.col("customer_id").cast(pl.Utf8),
+    pl.col("customer_id").cast(pl.Int32),
     ((pl.col("last_date") - pl.col("first_date")).dt.total_days().clip(0, 365)).alias("active_days"),
     pl.col("buy_count").cast(pl.Int32),
     pl.col("unique_items").cast(pl.Int32),
@@ -127,7 +130,7 @@ del user_hist_agg; gc.collect()
 user_type_hist = (history
     .select(["customer_id", "article_id"])
     .join(articles.select(["article_id", "product_type_name"]), on="article_id")
-    .with_columns(pl.col("customer_id").cast(pl.Utf8))
+    .with_columns(pl.col("customer_id").cast(pl.Int32))
 )
 user_type_counts = user_type_hist.group_by(
     ["customer_id", "product_type_name"]
@@ -152,28 +155,13 @@ del user_type_pref; gc.collect()
 
 # 只保留 join 需要的列
 user_lookup = user_features.select([
-    pl.col("customer_id").cast(pl.Utf8),
+    pl.col("customer_id").cast(pl.Int32),
     "buy_count", "active_days", "avg_price", "unique_items",
     "top_types", "top_affinities",
 ])
 del user_features; gc.collect()
 
-# ── 加载全局 user_id 映射 (convert_user_id.py 产出) ──
-MAP_PARQUET = os.path.join(CHANNEL_CACHE, "user_id_map.parquet")
-if not os.path.exists(MAP_PARQUET):
-    print("错误: 未找到 user_id_map.parquet，请先运行 convert_user_id.py")
-    sys.exit(1)
-uid_map_df = pl.read_parquet(MAP_PARQUET)
-
-# user_lookup 改用 int32 主键
-_user_cols = ["user_int"] + [c for c in user_lookup.columns if c != "customer_id"]
-user_lookup = (
-    user_lookup
-    .join(uid_map_df, left_on="customer_id", right_on="user_id")
-    .select(_user_cols)
-    .rename({"user_int": "customer_id"})
-)
-del uid_map_df; gc.collect()
+# user_lookup 已在加载时转为 Int32，无需再做映射 join
 print(f"  user_lookup: {user_lookup.height:,} 行 (int32 key)")
 print(f"  准备完成 ({time.time()-t0:.0f}s)")
 

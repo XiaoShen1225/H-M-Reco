@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 
 from hm_recommender.config import get_cache_dirs, ensure_output_dir
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
+from hm_recommender.data.loader import build_user_id_mapping, convert_customer_ids
 from hm_recommender.features import FeatureBuilder
 
 
@@ -36,6 +37,12 @@ def main():
     t0 = time.time()
     print("加载数据...")
     articles, customers, transactions = load_data(sample_frac=args.sample)
+
+    # ── customer_id Utf8→Int32: 一次性转换，下游全链路 Int32 ──
+    pathlib.Path(feat_store_dir).mkdir(parents=True, exist_ok=True)
+    int_to_str, str_to_int = build_user_id_mapping(customers, save_dir=feat_store_dir)
+    customers = convert_customer_ids(customers, str_to_int)
+    transactions = convert_customer_ids(transactions, str_to_int)
 
     print("清洗数据...")
     cc = CustomerCleaner().fit(customers)
