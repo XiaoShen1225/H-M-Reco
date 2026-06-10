@@ -61,7 +61,7 @@ class MultiRecallFusion:
         else:
             self._item_pop = []
 
-        self._last_recall_meta: LRUCache[str, dict] | None = (
+        self._last_recall_meta: LRUCache[int, dict] | None = (
             LRUCache(capacity=50_000) if track_meta else None)
 
     def _get_channels(self, uid, budgets):
@@ -179,11 +179,11 @@ class MultiRecallFusion:
 
         return result, recall_meta
 
-    def recall_one(self, user_id: str, limit: int | None = None) -> list[int]:
+    def recall_one(self, user_id, limit: int | None = None) -> list[int]:
         """Union + dedup 召回（单用户）"""
         if limit is None:
             limit = RECALL_CANDIDATE_LIMIT
-        uid = str(user_id)
+        uid = int(user_id)
         budgets = self._budgets
         channels = self._get_channels(uid, budgets)
 
@@ -200,14 +200,14 @@ class MultiRecallFusion:
 
         return result
 
-    def recall_one_with_meta(self, user_id: str, limit: int | None = None) -> tuple[list[int], dict]:
+    def recall_one_with_meta(self, user_id, limit: int | None = None) -> tuple[list[int], dict]:
         cands = self.recall_one(user_id, limit=limit)
         return cands, self.get_recall_meta(user_id)
 
-    def get_recall_meta(self, user_id: str) -> dict:
+    def get_recall_meta(self, user_id) -> dict:
         if not self._track_meta:
             return {}
-        return self._last_recall_meta.get(str(user_id)) or {}
+        return self._last_recall_meta.get(int(user_id)) or {}
 
     def get_all_recall_meta(self, user_ids: list[int] | None = None) -> dict[int, dict]:
         if not self._track_meta:

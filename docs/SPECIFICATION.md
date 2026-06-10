@@ -167,7 +167,8 @@ Step 8: 构建 Feature Store
   prepare_features.py → output/cache/features/
 
 Step 9: 构建融合召回缓存
-  run_recall.py → output/cache/recall/
+  fusion.py → output/cache/recall/
+  fusion.py --full → output/cache_full/recall/
 
 Step 10: 训练 LightGBM
   train.py → output/lgb_model.txt
@@ -182,7 +183,7 @@ Step 11: 验证 MAP@12
 | 变更内容 | 需重跑的步骤 |
 |----------|-------------|
 | 修改某通道召回逻辑 | Step 1 (该通道) → Step 5 → Step 8 → Step 9 → Step 11 |
-| 仅修改 experiment.py 权重 | Step 9 → Step 11 |
+| 仅修改 experiment.py 权重 | `fusion.py --full` → Step 11 |
 | 仅修改 LightGBM 特征/训练参数 | Step 8 → Step 10 → Step 11 |
 | 仅修改重排器 | Step 2 → Step 4 → Step 8 → Step 9 → Step 11 |
 | 首次运行或通道 parquet 重建后 | Step 3 (convert_user_id) → Step 4 (apply_reranker) |
@@ -199,6 +200,7 @@ Step 11: 验证 MAP@12
 | `feat_shap_audit.py` | **eval** | `cache/` | SHAP 特征审计 |
 | `apply_reranker.py --all` | **both** | `cache/` 或 `cache_full/` | 通道内重排 (支持 --full) |
 | `convert_user_id.py --all` | **both** | `cache/` 或 `cache_full/` | user_id Utf8→Int32 (支持 --full) |
+| `fusion.py` | **both** | `cache/` 或 `cache_full/` | 融合召回缓存 (独立) |
 | `predict.py -n N` | **eval** | `cache/` | 评估模式预测 |
 | `predict.py --full` | **full** | `cache_full/` | Kaggle 提交 |
 | `run_recall.py --full` | **full** | `cache_full/` | 全量召回缓存 |

@@ -49,6 +49,7 @@ def main():
     p.add_argument("--force", "-f", action="store_true", help="强制重建所有通道缓存")
     p.add_argument("--sample", "-s", type=float, default=None, help="采样比例")
     p.add_argument("--full", action="store_true", help="生产模式: 全量 transactions + 全量 customers")
+    p.add_argument("--skip-channels", action="store_true", help="跳过 Phase 1 通道召回 (仅重新融合)")
     p.add_argument("--skip-recall-rate", action="store_true", help="跳过 Recall@k 计算")
     args = p.parse_args()
 
@@ -59,9 +60,13 @@ def main():
     t_total = time.time()
 
     # ── 第一阶段: 逐通道召回 + 缓存 ──
-    print("\n[Phase 1] 逐通道召回 → 缓存")
-    for ch_name in CHANNELS:
-        run_channel(ch_name, args.users, args.force, args.sample, args.full)
+    if not args.skip_channels:
+        print("\n[Phase 1] 逐通道召回 → 缓存")
+        for ch_name in CHANNELS:
+            run_channel(ch_name, args.users, args.force, args.sample, args.full)
+        print("\n[!] 通道 parquet 仍为 Utf8 user_id，需运行 convert_user_id.py --all 转换")
+    else:
+        print("\n[Phase 1] 跳过 (--skip-channels)")
 
     # ── 第二阶段: Union merge + 缓存合并结果 ──
     print(f"\n[Phase 2] Union merge ...")
@@ -97,7 +102,7 @@ def main():
             cands_chunk = fusion.recall_many(chunk, limit=RECALL_CANDIDATE_LIMIT)
             if cands_chunk:
                 part_df = pl.DataFrame({
-                    "customer_id": list(cands_chunk.keys()),
+                    "customer_id": pl.Series("customer_id", list(cands_chunk.keys()), dtype=pl.Int32),
                     "article_ids": list(cands_chunk.values()),
                 })
                 part_path = os.path.join(tmpdir, f"part_{ci//CHUNK:05d}.parquet")
@@ -113,12 +118,12 @@ def main():
                 os.path.join(rec_cache_dir, "recall_cands.parquet"), compression="zstd")
         else:
             pl.DataFrame({"customer_id": [], "article_ids": []},
-                         schema={"customer_id": pl.Utf8, "article_ids": pl.List(pl.Int32)}
+                         schema={"customer_id": pl.Int32, "article_ids": pl.List(pl.Int32)}
                          ).write_parquet(os.path.join(rec_cache_dir, "recall_cands.parquet"))
 
         # 写入空 meta（生产模式无 meta，保持格式兼容）
         pl.DataFrame({"customer_id": [], "article_id": [], "channel": [], "rank": []},
-                     schema={"customer_id": pl.Utf8, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32}
+                     schema={"customer_id": pl.Int32, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32}
                      ).write_parquet(os.path.join(rec_cache_dir, "recall_meta.parquet"))
         shutil.rmtree(tmpdir, ignore_errors=True)
         cands = {}
