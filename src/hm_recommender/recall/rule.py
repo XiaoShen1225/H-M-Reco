@@ -212,5 +212,5 @@ class CandidateGenerator(AbstractRecallChannel):
         for uid in user_ids:
             cands = self.recall_one(uid, k=k)
             if cands:
-                result[str(uid)] = cands
+                result[int(uid)] = cands
         return result

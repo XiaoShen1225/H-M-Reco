@@ -47,7 +47,7 @@ class RepurchaseRecall(AbstractRecallChannel):
         )
         uid_idx = 0
         for row in ug.iter_rows(named=True):
-            uid_str = str(row["customer_id"])
+            uid_int = str(row["customer_id"])
             items = row["article_id"]
             days = row["_days_ago"]
             cnt = Counter()
@@ -61,13 +61,13 @@ class RepurchaseRecall(AbstractRecallChannel):
                 key=lambda a: (cnt[a], -best_day[a]), reverse=True)
             if sorted_items:
                 if user_index is not None:
-                    int_uid = user_index.uid_map.get(uid_str, uid_idx)
+                    int_uid = user_index.uid_map.get(uid_int, uid_idx)
                     if int_uid == uid_idx:
                         uid_idx += 1
                 else:
                     int_uid = uid_idx
                     uid_idx += 1
-                    self._uid_map[uid_str] = int_uid
+                    self._uid_map[uid_int] = int_uid
                 self._user_items[int_uid] = np.array(sorted_items, dtype=np.int32)
 
         logger.info(f"  RepurchaseRecall: {len(self._user_items)} 用户")
@@ -82,8 +82,8 @@ class RepurchaseRecall(AbstractRecallChannel):
     def recall_many(self, user_ids: list, k: int = 30) -> dict[str, list[int]]:
         result = {}
         for uid in user_ids:
-            uid_str = str(uid)
-            cands = self.recall_one(uid_str, k=k)
+            uid_int = int(uid)
+            cands = self.recall_one(uid_int, k=k)
             if cands:
-                result[uid_str] = cands
+                result[uid_int] = cands
         return result

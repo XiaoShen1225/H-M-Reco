@@ -73,7 +73,7 @@ class ALSRecall(AbstractRecallChannel):
             uid_map = self._user_index.uid_map
         else:
             user_ids = history["customer_id"].unique().to_list()
-            uid_map = {str(u): i for i, u in enumerate(user_ids)}
+            uid_map = {int(u): i for i, u in enumerate(user_ids)}
         self._uid_to_row = uid_map
         self._row_to_uid = {i: u for u, i in uid_map.items()}
         n_users = len(uid_map)
@@ -142,20 +142,20 @@ class ALSRecall(AbstractRecallChannel):
         result: dict[str, list[int]] = {}
 
         for uid in user_ids:
-            uid_str = str(uid)
-            row = self._uid_to_row.get(uid_str)
+            uid_int = int(uid)
+            row = self._uid_to_row.get(uid_int)
             seeds = []
             if self._user_index is not None:
-                for aid in self._user_index.get_items(uid_str):
+                for aid in self._user_index.get_items(uid_int):
                     idx = self._item_to_idx.get(int(aid))
                     if idx is not None:
                         seeds.append(idx)
-            user_seeds[uid_str] = seeds
+            user_seeds[uid_int] = seeds
 
         # 批量推理: 每次 batch_size 个用户做矩阵乘法
         batch_size = 4096
         for i in range(0, len(user_ids), batch_size):
-            batch_uids = [str(u) for u in user_ids[i:i + batch_size]]
+            batch_uids = [int(u) for u in user_ids[i:i + batch_size]]
             batch_rows = []
             batch_seeds = []
             for uid in batch_uids:

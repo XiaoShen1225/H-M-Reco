@@ -48,7 +48,7 @@ class SVDRecall(AbstractRecallChannel):
             uid_map = self._user_index.uid_map
         else:
             user_ids_list = history["customer_id"].unique().to_list()
-            uid_map = {str(u): i for i, u in enumerate(user_ids_list)}
+            uid_map = {int(u): i for i, u in enumerate(user_ids_list)}
 
         item_ids_in_hist = history["article_id"].unique().to_list()
         aid_to_col = {int(a): i for i, a in enumerate(item_ids_in_hist)}
@@ -58,9 +58,9 @@ class SVDRecall(AbstractRecallChannel):
         for batch in history.select(["customer_id", "article_id"]).iter_slices(500000):
             r_list, c_list = [], []
             for row in batch.iter_rows(named=True):
-                uid_str = str(row["customer_id"])
+                uid_int = str(row["customer_id"])
                 aid = int(row["article_id"])
-                r = uid_map.get(uid_str)
+                r = uid_map.get(uid_int)
                 c = aid_to_col.get(aid)
                 if r is not None and c is not None:
                     r_list.append(r)
@@ -114,28 +114,28 @@ class SVDRecall(AbstractRecallChannel):
             uids_out = []
 
             for uid in batch:
-                uid_str = str(uid)
-                row_idx = self._uid_map.get(uid_str)
+                uid_int = int(uid)
+                row_idx = self._uid_map.get(uid_int)
                 if row_idx is not None:
                     u_rows.append(self._U[row_idx])
-                    uids_out.append((uid_str, row_idx))
+                    uids_out.append((uid_int, row_idx))
                 else:
-                    uids_out.append((uid_str, -1))
+                    uids_out.append((uid_int, -1))
 
             if u_rows:
                 U_batch = np.stack(u_rows, axis=0)
                 scores_mat = U_batch @ Vt_hot  # (B, n_hot) instead of (B, ~100K)
                 vi = 0
-                for uid_str, row_idx in uids_out:
+                for uid_int, row_idx in uids_out:
                     if row_idx >= 0:
-                        result[uid_str] = (scores_mat[vi], hot_cols)
+                        result[uid_int] = (scores_mat[vi], hot_cols)
                         vi += 1
                     else:
-                        result[uid_str] = (np.zeros(0, dtype=np.float32),
+                        result[uid_int] = (np.zeros(0, dtype=np.float32),
                                           np.zeros(0, dtype=np.int32))
             else:
-                for uid_str, row_idx in uids_out:
-                    result[uid_str] = (np.zeros(0, dtype=np.float32),
+                for uid_int, row_idx in uids_out:
+                    result[uid_int] = (np.zeros(0, dtype=np.float32),
                                       np.zeros(0, dtype=np.int32))
 
         return result
@@ -154,11 +154,11 @@ class SVDRecall(AbstractRecallChannel):
 
         result = {}
         for uid in user_ids:
-            uid_str = str(uid)
-            entry = score_map.get(uid_str)
+            uid_int = int(uid)
+            entry = score_map.get(uid_int)
             if entry is None or len(entry[0]) == 0:
                 # 冷启动 fallback: 返回全局热门
-                result[uid_str] = self._global_pop[:k]
+                result[uid_int] = self._global_pop[:k]
                 continue
 
             scores, cols = entry
@@ -166,7 +166,7 @@ class SVDRecall(AbstractRecallChannel):
             # 排除已购商品 — 使用 UserIndex.get_items() 正确处理 str→int 键映射
             purchased = set()
             if self._user_index is not None:
-                items = self._user_index.get_items(uid_str)
+                items = self._user_index.get_items(uid_int)
                 for aid in items:
                     aid_int = int(aid)
                     col_idx = self._aid_to_col.get(aid_int)
@@ -190,9 +190,9 @@ class SVDRecall(AbstractRecallChannel):
                         break
 
             if top:
-                result[uid_str] = top
+                result[uid_int] = top
             else:
-                result[uid_str] = self._global_pop[:k]
+                result[uid_int] = self._global_pop[:k]
 
         return result
 

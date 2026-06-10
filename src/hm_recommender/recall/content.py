@@ -77,7 +77,7 @@ class ContentBasedRecall(AbstractRecallChannel):
             self._uid_to_row = self._user_index.uid_map
         else:
             user_ids = history["customer_id"].unique().to_list()
-            self._uid_to_row = {str(u): i for i, u in enumerate(user_ids)}
+            self._uid_to_row = {int(u): i for i, u in enumerate(user_ids)}
         self._row_to_uid = {i: u for u, i in self._uid_to_row.items()}
         n_users = len(self._uid_to_row)
         dim = self._item_embs.shape[1]
@@ -152,7 +152,7 @@ class ContentBasedRecall(AbstractRecallChannel):
         batch_size = 4096
 
         for i in range(0, len(user_ids), batch_size):
-            batch_uids = [str(u) for u in user_ids[i:i + batch_size]]
+            batch_uids = [int(u) for u in user_ids[i:i + batch_size]]
             batch_rows = []
             batch_seeds = []
             for uid in batch_uids:

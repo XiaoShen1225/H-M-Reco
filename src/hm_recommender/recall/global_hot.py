@@ -41,4 +41,4 @@ class GlobalHotRecall(AbstractRecallChannel):
 
     def recall_many(self, user_ids: list, k: int = 100) -> dict[str, list[int]]:
         top = self._merged[:k]
-        return {str(uid): top for uid in user_ids}
+        return {int(uid): top for uid in user_ids}

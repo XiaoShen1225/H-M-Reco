@@ -5,7 +5,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(BASE, "src"))
 
 import polars as pl
-from hm_recommender.data.loader import load_data
+from hm_recommender.data.loader import load_data, build_user_id_mapping, convert_customer_ids
 from hm_recommender.data import TransactionCleaner
 from hm_recommender.recall.user_index import UserIndex
 from hm_recommender.config import get_cache_dirs, RECALL_CANDIDATE_LIMIT, RANDOM_SEED
@@ -18,24 +18,31 @@ def _cache_paths(full=False):
 
 
 def prepare_data(sample_frac=None, n_users=None, full=False):
-    """加载数据 → 清洗 → 返回全部必要对象
+    """加载数据 → 清洗 → customer_id Utf8→Int32 → 返回全部必要对象
 
     full=False (评估模式): history = 最后 7 天前, target users = 验证周有购买的用户
     full=True  (生产模式): history = 全部 transactions, target users = 全部 customers
+
+    customer_id 在加载后立即转为 Int32，映射表保存到 channel_cache_dir。
     """
     articles, customers, transactions = load_data(sample_frac=sample_frac)
+
+    # ── customer_id Utf8→Int32: 一次性转换，下游全链路使用 Int32 ──
+    ch_cache_dir, _ = _cache_paths(full=full)
+    int_to_str, str_to_int = build_user_id_mapping(customers, save_dir=ch_cache_dir)
+    customers = convert_customer_ids(customers, str_to_int)
+    transactions = convert_customer_ids(transactions, str_to_int)
 
     if full:
         # 生产模式: 全量数据构建通道, 全量用户召回
         tc = TransactionCleaner().fit(transactions)
         history_clean = tc.transform(transactions, filter_price=False)
         user_idx = UserIndex(history_clean)
-        gt_users = [str(u) for u in customers["customer_id"].unique().to_list()]
+        gt_users = sorted(customers["customer_id"].unique().to_list())
         import random
         random.seed(RANDOM_SEED)
         if n_users and n_users < len(gt_users):
-            gt_users = random.sample(gt_users, n_users)
-        gt_users.sort()
+            gt_users = sorted(random.sample(gt_users, n_users))
     else:
         # 评估模式: history/valid 时间切分
         max_date = transactions["t_dat"].max()
@@ -50,12 +57,11 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
         valid_txn = transactions.filter(
             (pl.col("t_dat") >= valid_start) & (pl.col("t_dat") <= max_date)
         )
-        gt_users = [str(u) for u in valid_txn["customer_id"].unique().to_list()]
+        gt_users = sorted(valid_txn["customer_id"].unique().to_list())
         import random
         random.seed(RANDOM_SEED)
         if n_users and n_users < len(gt_users):
-            gt_users = random.sample(gt_users, n_users)
-        gt_users.sort()
+            gt_users = sorted(random.sample(gt_users, n_users))
 
     return articles, customers, history_clean, user_idx, gt_users
 
@@ -72,7 +78,7 @@ def save_channel_cache(channel_name, cands_dict, full=False):
 
     df = pl.DataFrame(rows) if rows else pl.DataFrame(
         {"user_id": [], "article_id": [], "rank": []},
-        schema={"user_id": pl.Utf8, "article_id": pl.Int32, "rank": pl.Int32})
+        schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32})
     path = os.path.join(cache_dir, f"{channel_name}.parquet")
     df.write_parquet(path)
     return path
@@ -111,11 +117,10 @@ def save_channel_cache_streaming(channel_name, channel, test_users, k, full=Fals
 
             idx = 0
             for uid, aids in cands.items():
-                uid_s = str(uid)
                 n = len(aids)
                 aid_arr[idx:idx+n] = np.asarray(aids, dtype=np.int32)
                 rank_arr[idx:idx+n] = np.arange(n, dtype=np.int32)
-                uid_list[idx:idx+n] = [uid_s] * n
+                uid_list[idx:idx+n] = [int(uid)] * n
                 idx += n
 
             part_df = pl.DataFrame({"user_id": uid_list, "article_id": aid_arr, "rank": rank_arr})
@@ -132,7 +137,7 @@ def save_channel_cache_streaming(channel_name, channel, test_users, k, full=Fals
         pl.scan_parquet(part_paths).sink_parquet(parquet_path, compression="zstd")
     else:
         pl.DataFrame({"user_id": [], "article_id": [], "rank": []},
-                     schema={"user_id": pl.Utf8, "article_id": pl.Int32, "rank": pl.Int32}
+                     schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32}
                      ).write_parquet(parquet_path)
 
     shutil.rmtree(tmpdir, ignore_errors=True)

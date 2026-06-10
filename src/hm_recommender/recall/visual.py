@@ -364,12 +364,12 @@ class VisualRecall(AbstractRecallChannel):
         uid_to_idxs = {}
         cold_uids = []
         for uid in user_ids:
-            uid_str = str(uid)
-            idxs = self._user_img_items.get(uid_str)
+            uid_int = int(uid)
+            idxs = self._user_img_items.get(uid_int)
             if idxs is not None and len(idxs) > 0:
-                uid_to_idxs[uid_str] = idxs
+                uid_to_idxs[uid_int] = idxs
             else:
-                cold_uids.append(uid_str)
+                cold_uids.append(uid_int)
 
         result = {uid: self._global_pop[:k] for uid in cold_uids}
         if not uid_to_idxs:

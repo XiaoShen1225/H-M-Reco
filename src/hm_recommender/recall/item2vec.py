@@ -86,8 +86,8 @@ class Item2VecRecall(AbstractRecallChannel):
         logger.info(f"  Item2Vec: 预计算用户向量...")
         self._user_embeddings = {}  # int_uid → normalized avg vector
         batch_bad = 0
-        for uid_str, int_uid in self._user_index.uid_map.items():
-            items = self._user_index.get_items(uid_str)
+        for uid_int, int_uid in self._user_index.uid_map.items():
+            items = self._user_index.get_items(uid_int)
             vecs = []
             for aid in items:
                 row = self._aid_to_row.get(int(aid))
@@ -121,14 +121,14 @@ class Item2VecRecall(AbstractRecallChannel):
             batch_vecs = []
             batch_uids = []
             for uid in batch:
-                uid_str = str(uid)
-                int_uid = self._user_index.uid_map.get(uid_str) if self._user_index else None
+                uid_int = int(uid)
+                int_uid = self._user_index.uid_map.get(uid_int) if self._user_index else None
                 vec = self._user_embeddings.get(int_uid) if int_uid is not None else None
                 if vec is not None:
                     batch_vecs.append(vec)
-                    batch_uids.append((uid_str, True))
+                    batch_uids.append((uid_int, True))
                 else:
-                    batch_uids.append((uid_str, False))
+                    batch_uids.append((uid_int, False))
 
             if batch_vecs:
                 # 批量点积 → top-k
@@ -140,7 +140,7 @@ class Item2VecRecall(AbstractRecallChannel):
                     top_indices, np.argsort(-np.take_along_axis(scores, top_indices, axis=1), axis=1), axis=1)
 
                 vi = 0
-                for uid_str, has_vec in batch_uids:
+                for uid_int, has_vec in batch_uids:
                     if has_vec:
                         top = []
                         seen = set()
@@ -151,13 +151,13 @@ class Item2VecRecall(AbstractRecallChannel):
                                 seen.add(aid)
                                 if len(top) >= k:
                                     break
-                        result[uid_str] = top if top else self._global_pop[:k]
+                        result[uid_int] = top if top else self._global_pop[:k]
                         vi += 1
                     else:
-                        result[uid_str] = self._global_pop[:k]
+                        result[uid_int] = self._global_pop[:k]
             else:
-                for uid_str, _ in batch_uids:
-                    result[uid_str] = self._global_pop[:k]
+                for uid_int, _ in batch_uids:
+                    result[uid_int] = self._global_pop[:k]
 
         return result
 

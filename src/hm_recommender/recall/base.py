@@ -25,9 +25,9 @@ class AbstractRecallChannel(ABC):
         """批量召回（默认逐用户，子类可覆写为批量优化）"""
         result = {}
         for uid in user_ids:
-            cands = self.recall_one(str(uid), k)
+            cands = self.recall_one(int(uid), k)
             if cands:
-                result[str(uid)] = cands
+                result[int(uid)] = cands
         return result
 
     def __repr__(self):

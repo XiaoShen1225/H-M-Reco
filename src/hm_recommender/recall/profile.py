@@ -73,17 +73,17 @@ class UserProfileRecall(AbstractRecallChannel):
 
         # 向量化处理：批量获取 customer_id 和 _profile
         cust_subset = cust_df.select(["customer_id", "_profile"])
-        uids = [str(uid) for uid in cust_subset["customer_id"].to_list()]
+        uids = [int(uid) for uid in cust_subset["customer_id"].to_list()]
         profiles = [str(pk) for pk in cust_subset["_profile"].to_list()]
 
-        for uid_str, pk_str in zip(uids, profiles):
+        for uid_int, pk_str in zip(uids, profiles):
             if user_index is not None:
-                int_uid = user_index.uid_map.get(uid_str)
+                int_uid = user_index.uid_map.get(uid_int)
                 if int_uid is None:
                     continue
             else:
                 int_uid = len(self._uid_map)
-                self._uid_map[uid_str] = int_uid
+                self._uid_map[uid_int] = int_uid
 
             pk_int = profile_to_int[pk_str]
             self._user_profiles[int_uid] = pk_int
@@ -144,17 +144,17 @@ class UserProfileRecall(AbstractRecallChannel):
         result = {}
         global_pop = self._global_pop
         for uid in user_ids:
-            uid_str = str(uid)
-            int_uid = self._uid_map.get(uid_str)
+            uid_int = int(uid)
+            int_uid = self._uid_map.get(uid_int)
             if int_uid is None:
-                result[uid_str] = global_pop[:k]
+                result[uid_int] = global_pop[:k]
                 continue
             profile = self._user_profiles.get(int_uid, -1)
             pop = self._profile_pop.get(profile, global_pop)
             trending = self._profile_trending.get(profile, global_pop)
             merged = list(dict.fromkeys(trending + pop))
             if merged:
-                result[uid_str] = merged[:k]
+                result[uid_int] = merged[:k]
         return result
 
     # ── 通道状态缓存 ──

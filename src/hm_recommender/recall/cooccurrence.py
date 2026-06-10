@@ -112,7 +112,7 @@ class CooccurrenceRecall(AbstractRecallChannel):
             uid_map = self._user_index.uid_map
         else:
             user_ids = history["customer_id"].unique().to_list()
-            uid_map = {str(u): i for i, u in enumerate(user_ids)}
+            uid_map = {int(u): i for i, u in enumerate(user_ids)}
         n_users = len(uid_map)
 
         # 时间加权 user-item 矩阵 — 分 chunk 向量化计算权重
@@ -218,17 +218,17 @@ class CooccurrenceRecall(AbstractRecallChannel):
         sim = self._sim_matrix
 
         for uid in user_ids:
-            uid_str = str(uid)
+            uid_int = int(uid)
             seed_indices = []
             if self._user_index is not None:
-                items = self._user_index.get_items(uid_str)
+                items = self._user_index.get_items(uid_int)
                 for aid in items:
                     idx = self._item_to_idx.get(int(aid))
                     if idx is not None:
                         seed_indices.append(idx)
 
             if not seed_indices:
-                result[uid_str] = self._global_pop[:k]
+                result[uid_int] = self._global_pop[:k]
                 continue
 
             sub_sim = sim[seed_indices]
@@ -239,7 +239,7 @@ class CooccurrenceRecall(AbstractRecallChannel):
 
             n_needed = min(k, int(np.sum(scores > 0)))
             if n_needed == 0:
-                result[uid_str] = self._global_pop[:k]
+                result[uid_int] = self._global_pop[:k]
                 continue
 
             top_indices = np.argpartition(-scores, min(n_needed, len(scores)) - 1)[:n_needed]
@@ -255,9 +255,9 @@ class CooccurrenceRecall(AbstractRecallChannel):
                     if len(top) >= k:
                         break
             if top:
-                result[uid_str] = top
+                result[uid_int] = top
             else:
-                result[uid_str] = self._global_pop[:k]
+                result[uid_int] = self._global_pop[:k]
 
         return result
 

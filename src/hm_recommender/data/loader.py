@@ -4,7 +4,11 @@
 - 仅加载必要列
 - 支持 cache 目录读取（从 data/ 或项目根）
 - reduce_mem_usage: 自动将 int64→int32, float64→float32
+- build_user_id_mapping: 构建 Utf8→Int32 用户 ID 映射
+- convert_customer_ids: 将 DataFrame 的 customer_id 列转为 Int32
 """
+import json
+import os
 import time
 import pathlib
 from datetime import timedelta
@@ -151,6 +155,94 @@ def load_data(data_dir=None, sample_frac=None):
     elapsed = time.time() - t0
     logger.info(f"数据加载完成 | 总耗时 {elapsed:.1f}s")
     return articles, customers, tx
+
+
+def build_user_id_mapping(customers_df=None, save_dir=None):
+    """从 customers 表构建 Utf8↔Int32 双向映射。
+
+    用 Polars Categorical 编码为每个 customer_id 分配 0..N-1 的 Int32 码。
+    与 convert_user_id.py 逻辑一致，可替代独立脚本。
+
+    Parameters
+    ----------
+    customers_df : pl.DataFrame
+        含 customer_id 列的 DataFrame。若为 None，从 DATA_DIR/customers.csv 加载。
+    save_dir : str, optional
+        保存 user_id_map.json + user_id_map.parquet 的目录。
+
+    Returns
+    -------
+    int_to_str : dict   {str(int_code): original_hex_string}
+    str_to_int : dict   {original_hex_string: int_code}
+    """
+    if customers_df is None:
+        customers_df = pl.read_csv(
+            os.path.join(DATA_DIR, "customers.csv"),
+            columns=["customer_id"],
+        )
+    all_uids = customers_df["customer_id"].to_list()
+    n_users = len(all_uids)
+    # Polars Categorical: 按首次出现顺序分配 0..N-1 物理码
+    uid_cat = pl.Series("customer_id", all_uids).cast(pl.Categorical)
+    int_codes = uid_cat.to_physical().to_numpy().astype(np.int32)
+    int_to_str = {str(k): v for k, v in zip(int_codes, all_uids)}
+    str_to_int = {v: int(k) for k, v in int_to_str.items()}
+
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+        with open(os.path.join(save_dir, "user_id_map.json"), "w") as f:
+            json.dump(int_to_str, f)
+        uid_map = pl.DataFrame({
+            "user_id": pl.Series("user_id", all_uids, dtype=pl.Utf8),
+            "user_int": pl.Series("user_int", range(n_users), dtype=pl.Int32),
+        })
+        uid_map.write_parquet(os.path.join(save_dir, "user_id_map.parquet"))
+        logger.info(f"user_id 映射已保存: {n_users:,} 条目 → {save_dir}")
+
+    return int_to_str, str_to_int
+
+
+def convert_customer_ids(df, str_to_int, col="customer_id"):
+    """将 DataFrame 的 customer_id 列从 Utf8 转为 Int32。
+
+    非映射中的用户被丢弃（应覆盖全部 customers.csv 用户）。
+
+    Parameters
+    ----------
+    df : pl.DataFrame
+    str_to_int : dict   {hex_string: int_code}
+    col : str           列名 (默认 "customer_id")
+
+    Returns
+    -------
+    pl.DataFrame  (customer_id 列变为 Int32)
+    """
+    if col not in df.columns or str_to_int is None:
+        return df
+    mapping_df = pl.DataFrame({
+        col: pl.Series(col, list(str_to_int.keys()), dtype=pl.Utf8),
+        "_int_uid": pl.Series("_int_uid", list(str_to_int.values()), dtype=pl.Int32),
+    })
+    result = df.join(mapping_df, on=col, how="inner")
+    result = result.drop(col).rename({"_int_uid": col})
+    n_dropped = len(df) - len(result)
+    if n_dropped > 0:
+        logger.warning(f"  convert_customer_ids: {n_dropped:,} 行无映射 → 丢弃")
+    logger.info(f"  customer_id: Utf8 → Int32 ({len(result):,} 行)")
+    return result
+
+
+def load_user_id_mapping(cache_dir):
+    """从 cache_dir 加载 user_id_map.json，返回 (int_to_str, str_to_int)。"""
+    map_path = os.path.join(cache_dir, "user_id_map.json")
+    if not os.path.exists(map_path):
+        raise FileNotFoundError(
+            f"未找到 {map_path}，请先调用 build_user_id_mapping() 或 convert_user_id.py"
+        )
+    with open(map_path) as f:
+        int_to_str = json.load(f)
+    str_to_int = {v: int(k) for k, v in int_to_str.items()}
+    return int_to_str, str_to_int
 
 
 def _validate_schema(articles, customers):

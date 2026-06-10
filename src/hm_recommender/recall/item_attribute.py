@@ -130,9 +130,9 @@ class ItemAttributeRecall(AbstractRecallChannel):
     def recall_many(self, user_ids: list, k: int = 200) -> dict[str, list[int]]:
         result = {}
         for uid in user_ids:
-            cands = self.recall_one(str(uid), k=k)
+            cands = self.recall_one(int(uid), k=k)
             if cands:
-                result[str(uid)] = cands
+                result[int(uid)] = cands
         return result
 
     def save(self, cache_dir: str):

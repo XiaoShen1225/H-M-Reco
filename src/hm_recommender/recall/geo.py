@@ -100,14 +100,14 @@ class GeoBasedRecall(AbstractRecallChannel):
         # 用户品类历史
         self._user_ptypes: dict[str, set] = {}
         if user_index is not None:
-            for uid_str, int_uid in user_index.uid_map.items():
-                items = user_index.get_items(uid_str)
+            for uid_int, int_uid in user_index.uid_map.items():
+                items = user_index.get_items(uid_int)
                 ptypes = set()
                 for aid in items:
                     t = self._aid_to_type.get(int(aid))
                     if t:
                         ptypes.add(t)
-                self._user_ptypes[uid_str] = ptypes
+                self._user_ptypes[uid_int] = ptypes
 
     @staticmethod
     def _build_region_map(customers):
@@ -140,14 +140,14 @@ class GeoBasedRecall(AbstractRecallChannel):
 
         result: dict[str, list[int]] = {}
         for uid in user_ids:
-            uid_str = str(uid)
-            region = self._uid_to_region.get(uid_str, "global")
+            uid_int = int(uid)
+            region = self._uid_to_region.get(uid_int, "global")
             candidates = self._region_items.get(region, [])
             if not candidates:
                 candidates = self._global_pop
 
             # 品类过滤：优先推荐用户买过的品类
-            ptypes = self._user_ptypes.get(uid_str, set())
+            ptypes = self._user_ptypes.get(uid_int, set())
             top = []
             seen = set()
             # 先推同品类
@@ -173,11 +173,11 @@ class GeoBasedRecall(AbstractRecallChannel):
             # 屏蔽已购
             if self._user_index is not None:
                 purchased = set()
-                for aid in self._user_index.get_items(uid_str):
+                for aid in self._user_index.get_items(uid_int):
                     purchased.add(int(aid))
                 top = [a for a in top if a not in purchased]
 
-            result[uid_str] = top[:k] if top else self._global_pop[:k]
+            result[uid_int] = top[:k] if top else self._global_pop[:k]
 
         return result
 

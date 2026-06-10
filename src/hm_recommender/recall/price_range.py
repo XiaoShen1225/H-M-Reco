@@ -75,14 +75,14 @@ class PriceRangeRecall(AbstractRecallChannel):
         else:
             self._uid_map = {}
         for row in user_price.iter_rows(named=True):
-            uid_str = str(row["customer_id"])
+            uid_int = str(row["customer_id"])
             if user_index is not None:
-                int_uid = user_index.uid_map.get(uid_str)
+                int_uid = user_index.uid_map.get(uid_int)
                 if int_uid is None:
                     continue
             else:
                 int_uid = len(self._uid_map)
-                self._uid_map[uid_str] = int_uid
+                self._uid_map[uid_int] = int_uid
             self._user_bucket[int_uid] = self._assign_bucket(row["_avg_price"])
 
         logger.info(f"  PriceRangeRecall: {n_buckets} 桶, "
@@ -229,5 +229,5 @@ class PriceRangeRecall(AbstractRecallChannel):
         for uid in user_ids:
             cands = self.recall_one(uid, k=k)
             if cands:
-                result[str(uid)] = cands
+                result[int(uid)] = cands
         return result

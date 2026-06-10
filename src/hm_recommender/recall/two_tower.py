@@ -166,7 +166,7 @@ class UserItemDataset(Dataset):
         self.user_df = user_df
         self.item_df = item_df
         # user_id → row index in user_df
-        self.user_idx = {str(uid): i for i, uid in enumerate(user_df["customer_id"].to_list())}
+        self.user_idx = {int(uid): i for i, uid in enumerate(user_df["customer_id"].to_list())}
         self.item_idx = {int(aid): i for i, aid in enumerate(item_df["article_id"].to_list())}
 
         # 预提取 numpy（针对存在的 user/item，用 get 回退）
@@ -282,7 +282,7 @@ class TwoTowerRecall(AbstractRecallChannel):
             for n in self._user_num_names:
                 self._user_num_np[n] = user_feat_df[n].fill_null(0).cast(pl.Float32).to_numpy()
             for i, uid in enumerate(user_feat_df["customer_id"].to_list()):
-                self._user_id_to_row[str(uid)] = i
+                self._user_id_to_row[int(uid)] = i
         else:
             self._user_cat_np = {}
             self._user_num_np = {}
@@ -408,7 +408,7 @@ class TwoTowerRecall(AbstractRecallChannel):
         if k is None:
             k = self._top_k
         if self._item_embs is None:
-            return {str(uid): self._global_pop[:k] for uid in user_ids}
+            return {int(uid): self._global_pop[:k] for uid in user_ids}
 
         self._model.eval()
         result = {}
@@ -418,7 +418,7 @@ class TwoTowerRecall(AbstractRecallChannel):
         with torch.no_grad():
             for start in range(0, len(user_ids), bs):
                 end = min(start + bs, len(user_ids))
-                batch_uids = [str(u) for u in user_ids[start:end]]
+                batch_uids = [int(u) for u in user_ids[start:end]]
 
                 u_cat, u_num_np = self._get_user_batch_features(batch_uids)
 
