@@ -200,8 +200,8 @@ def main():
         print(f"test.csv: {test_path}")
         print(f"总耗时: {time.time()-t0:.0f}s")
     else:
-        # 全量提交: customer_id 已转为 Int32
-        all_users = sorted(transactions["customer_id"].unique().to_list())
+        # 全量提交: 使用 customers 表确保覆盖所有用户（含无购买记录的冷启动用户）
+        all_users = sorted(customers["customer_id"].unique().to_list())
         print(f"全量用户: {len(all_users):,}")
 
         # ── 恢复模式: 跳过已完成用户 ──
@@ -210,8 +210,10 @@ def main():
             if not pathlib.Path(args.resume_from).exists():
                 print(f"错误: 恢复文件不存在: {args.resume_from}")
                 sys.exit(1)
-            prev_df = pl.read_parquet(args.resume_from).with_columns(
-                pl.col("customer_id").cast(pl.Int32))
+            prev_df = pl.read_parquet(args.resume_from)
+            # resume 文件可能是 string customer_id，用 str_to_int 转 Int32
+            prev_df = prev_df.with_columns(
+                pl.col("customer_id").replace_strict(str_to_int).cast(pl.Int32))
             completed = set(prev_df["customer_id"].to_list())
             all_users = [u for u in all_users if u not in completed]
             prev_submissions = prev_df.to_dicts()
