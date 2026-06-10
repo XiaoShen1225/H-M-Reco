@@ -331,7 +331,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 .collect(streaming=True)
             )
             self._user_season_df = user_top_season.with_columns(
-                pl.col("customer_id").cast(pl.Int32)
+                pl.col("customer_id").cast(pl.Utf8)
             )
 
             # 用户季节多样性: 用户跨越几个季节购买
@@ -341,7 +341,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 .collect(streaming=True)
             )
             self._user_season_div_df = user_season_diversity.with_columns(
-                pl.col("customer_id").cast(pl.Int32)
+                pl.col("customer_id").cast(pl.Utf8)
             )
 
             self._season_features["enabled"] = True
@@ -473,7 +473,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             .collect(streaming=True)
         )
         self._user_item_dates_df = repurchase_agg.select([
-            pl.col("customer_id").cast(pl.Int32),
+            pl.col("customer_id").cast(pl.Utf8),
             pl.col("article_id").cast(pl.Int32),
             pl.col("_rp_last_date"),
         ])
@@ -498,7 +498,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 pl.col("price").mean().alias("_user_avg_price")
             ).collect(streaming=True)
             self._user_price_df = user_price_agg.select([
-                pl.col("customer_id").cast(pl.Int32),
+                pl.col("customer_id").cast(pl.Utf8),
                 pl.col("_user_avg_price").cast(pl.Float32),
             ])
             self._article_price_map = {}  # 保持向后兼容
@@ -562,7 +562,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         # ── 预建用户画像 lookup ──
         self._cust_profile_lookups = {}
         if self.customers is not None:
-            cust_id_str = self.customers["customer_id"].cast(pl.Int32)
+            cust_id_str = self.customers["customer_id"].cast(pl.Utf8)
             for col in ["age", "FN", "Active"]:
                 if col in self.customers.columns:
                     vals = self.customers[col].fill_null(0) if col != "age" else self.customers[col]
@@ -604,7 +604,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     h_with_cats.lazy().group_by("customer_id")
                     .agg(agg_exprs)
                     .collect(streaming=True)
-                    .with_columns(pl.col("customer_id").cast(pl.Int32))
+                    .with_columns(pl.col("customer_id").cast(pl.Utf8))
                 )
 
                 # 将 _cat_cols 中缺失的列补充到 _article_attr_map
@@ -646,7 +646,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     )
                     self._user_stats = self._user_stats.join(
                         cat_entropy.select([
-                            pl.col("customer_id").cast(pl.Int32),
+                            pl.col("customer_id").cast(pl.Utf8),
                             pl.col("user_category_entropy").cast(pl.Float32),
                         ]),
                         on="customer_id", how="left",
@@ -742,13 +742,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if self._cust_profile_df is None and self._cust_profile_lookups:
             first_col = list(self._cust_profile_lookups.keys())[0]
             cids = sorted(self._cust_profile_lookups[first_col].keys())
-            cp_data = {"customer_id": pl.Series("customer_id", [int(c) for c in cids], dtype=pl.Int32)}
+            cp_data = {"customer_id": pl.Series("customer_id", [str(c) for c in cids], dtype=pl.Utf8)}
             for col in ["age", "FN", "Active"]:
                 if col in self._cust_profile_lookups:
                     val_map = self._cust_profile_lookups[col]
                     dtype = pl.Float32 if col == "age" else pl.Int8
                     default = self._cust_age_median if col == "age" else 0
-                    raw_vals = [val_map.get(int(cid), default) for cid in cids]
+                    raw_vals = [val_map.get(str(cid), default) for cid in cids]
                     # 缓存加载时值可能为字符串，需显式转换
                     if col == "age":
                         raw_vals = [float(v) for v in raw_vals]
@@ -761,7 +761,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 val_lookup = self._cust_profile_lookups.get(col, {})
                 cp_data[f"{col}_code"] = pl.Series(
                     f"{col}_code",
-                    [code_map.get(str(val_lookup.get(int(cid), "")), -1) for cid in cids],
+                    [code_map.get(str(val_lookup.get(str(cid), "")), -1) for cid in cids],
                     dtype=pl.Int16,
                 )
             self._cust_profile_df = pl.DataFrame(cp_data)
@@ -794,7 +794,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             pl.col("section_no_fav").cast(pl.Int32).fill_null(0)
         )
 
-        return fav_df.with_columns(pl.col("customer_id").cast(pl.Int32))
+        return fav_df.with_columns(pl.col("customer_id").cast(pl.Utf8))
 
     def _build_user_feat_df(self) -> None:
         """预合并所有纯用户侧特征表为一张宽表。
@@ -810,7 +810,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
 
         # 基础: user_stats
         df = self._user_stats.with_columns(
-            pl.col("customer_id").cast(pl.Int32)
+            pl.col("customer_id").cast(pl.Utf8)
         )
 
         # join user_price
@@ -1132,7 +1132,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "user_days_active": "active_days",
         }
         user_lookup = self._user_stats.select([
-            pl.col(k).cast(pl.Int32).alias(v) if k == "customer_id" else pl.col(k).alias(v)
+            pl.col(k).cast(pl.Utf8).alias(v) if k == "customer_id" else pl.col(k).alias(v)
             for k, v in user_cols.items() if k in self._user_stats.columns
         ])
 
@@ -1140,13 +1140,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if self._user_feat_df is not None and "_user_avg_price" in self._user_feat_df.columns:
             user_lookup = user_lookup.join(
                 self._user_feat_df.select([
-                    pl.col("customer_id").cast(pl.Int32),
+                    pl.col("customer_id").cast(pl.Utf8),
                     pl.col("_user_avg_price").alias("avg_price"),
                 ]), on="customer_id", how="left")
         elif self._user_price_df is not None:
             user_lookup = user_lookup.join(
                 self._user_price_df.select([
-                    pl.col("customer_id").cast(pl.Int32),
+                    pl.col("customer_id").cast(pl.Utf8),
                     pl.col("_user_avg_price").alias("avg_price"),
                 ]), on="customer_id", how="left")
         else:
@@ -1291,7 +1291,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             self._build_cheap_lookups()
 
         pairs = pairs_df.select([
-            pl.col("customer_id").cast(pl.Int32),
+            pl.col("customer_id").cast(pl.Utf8),
             pl.col("article_id").cast(pl.Int32),
         ])
         n = len(pairs)
@@ -1303,18 +1303,15 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if recall_meta is not None:
             meta_rows = []
             for uid, items in recall_meta.items():
-                uid_int = int(uid)
+                uid_str = str(uid)
                 for aid, info in items.items():
                     meta_rows.append({
-                        "customer_id": uid_int,
+                        "customer_id": uid_str,
                         "article_id": int(aid),
                         "_ch": info.get("channel", ""),
                         "_cr": info.get("channel_rank", info.get("rank", 0)),
                     })
-            meta_df = pl.DataFrame(meta_rows, schema={
-                "customer_id": pl.Int32, "article_id": pl.Int32,
-                "_ch": pl.Utf8, "_cr": pl.Int32,
-            }, orient="row")
+            meta_df = pl.DataFrame(meta_rows)
             pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
             channels = pairs["_ch"].fill_null("").to_list()
             channel_ranks = pairs["_cr"].fill_null(0).to_numpy().astype(np.float32)
@@ -1338,7 +1335,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             self._build_cheap_lookups()
 
         pairs = pairs_df.select([
-            pl.col("customer_id").cast(pl.Int32),
+            pl.col("customer_id").cast(pl.Utf8),
             pl.col("article_id").cast(pl.Int32),
         ])
         n = len(pairs)
@@ -1361,7 +1358,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         """
         if isinstance(pairs_df, pl.DataFrame):
             pairs = pairs_df.select([
-                pl.col("customer_id").cast(pl.Int32),
+                pl.col("customer_id").cast(pl.Utf8),
                 pl.col("article_id").cast(pl.Int32),
             ])
         else:
@@ -1683,13 +1680,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             batch_uids = set(pairs["customer_id"].to_list())
             meta_rows = []
             for uid, items in recall_meta.items():
-                uid_int = int(uid)
-                if uid_int not in batch_uids:
+                uid_str = str(uid)
+                if uid_str not in batch_uids:
                     continue
                 for aid, info in items.items():
-                    meta_rows.append((uid_int, int(aid), info.get("channel", ""), info.get("rank", 1)))
+                    meta_rows.append((uid_str, int(aid), info.get("channel", ""), info.get("rank", 1)))
             meta_df = pl.DataFrame(meta_rows, schema={
-                "customer_id": pl.Int32, "article_id": pl.Int32,
+                "customer_id": pl.Utf8, "article_id": pl.Int32,
                 "_ch": pl.Utf8, "_rk": pl.Int32,
             }, orient="row")
 
@@ -1939,7 +1936,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             up = pl.read_parquet(uprice_path)
             price_col = "_user_avg_price" if "_user_avg_price" in up.columns else "avg_price"
             self._user_price_df = up.select([
-                pl.col("customer_id").cast(pl.Int32),
+                pl.col("customer_id").cast(pl.Utf8),
                 pl.col(price_col).alias("_user_avg_price").cast(pl.Float32),
             ])
             self._user_avg_price_map = {}
@@ -2010,7 +2007,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if os.path.exists(cp_lookups_path):
             # 直接构建 _cust_profile_df，跳过 137 万条目 dict (R102/R105)
             cp_raw = pl.read_parquet(cp_lookups_path)
-            cp_data = {"customer_id": cp_raw["customer_id"].cast(pl.Int32)}
+            cp_data = {"customer_id": cp_raw["customer_id"].cast(pl.Utf8)}
             for col in ["age", "FN", "Active"]:
                 if col in cp_raw.columns:
                     s = cp_raw[col].cast(pl.Utf8)

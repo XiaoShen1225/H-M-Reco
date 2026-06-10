@@ -22,7 +22,7 @@ from hm_recommender.config import (
     VISUAL_BACKBONE,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.recall import MultiRecallFusion, UserIndex
+from hm_recommender.recall import UserIndex
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
@@ -64,6 +64,11 @@ def main():
     str_to_int = {v: int(k) for k, v in int_to_str.items()}
     print(f"  user_id 映射: {len(int_to_str):,} 条目")
 
+    # ── customer_id Utf8→Int32 (与 _base.py prepare_data 保持一致) ──
+    from hm_recommender.data.loader import convert_customer_ids
+    customers = convert_customer_ids(customers, str_to_int)
+    transactions = convert_customer_ids(transactions, str_to_int)
+
     from datetime import timedelta
     max_date = transactions["t_dat"].max()
     valid_start = max_date - timedelta(days=7)
@@ -89,13 +94,58 @@ def main():
     feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
     feat_builder.feature_names_ = feat_builder._build_feature_names()
 
-    print("加载召回缓存 + 构建 Fusion (lazy) ...")
-    from hm_recommender.experiment import ChannelRegistry
-    ch_cache_dir = cache_dirs["channel_cache_dir"]
-    budgets = ChannelRegistry().get_budgets()
-    weights = ChannelRegistry().get_weights()
-    fusion = MultiRecallFusion.from_channel_caches(
-        ch_cache_dir, budgets=budgets, weights=weights, track_meta=True)
+    print("加载预计算融合缓存 ...")
+    # 直接用 fusion.py 产出的 recall_cands.parquet + recall_meta.parquet
+    # 避免从 8 个通道 parquet 重新实时融合，节省内存和时间
+    cands_path = os.path.join(rec_cache_dir, "recall_cands.parquet")
+    meta_path = os.path.join(rec_cache_dir, "recall_meta.parquet")
+
+    class PrecomputedFusion:
+        def __init__(self, cands_path, meta_path):
+            self._cands_lazy = pl.scan_parquet(cands_path)
+            self._meta_lazy = pl.scan_parquet(meta_path)
+            # 热门兜底: 从 candidates 中取出现最多的 article
+            top_df = (
+                self._cands_lazy
+                .select(pl.col("article_ids").list.explode().alias("aid"))
+                .group_by("aid").len().sort("len", descending=True).head(12)
+                .collect()
+            )
+            self._item_pop = top_df["aid"].to_list()
+
+        def recall_channels_separately(self, user_ids, parallel=False):
+            return {}  # 使用预计算融合，不需要逐通道召回
+
+        def fuse_channel_results(self, channel_results, user_ids):
+            chunk_set = set(int(u) for u in user_ids)
+            df = self._cands_lazy.filter(
+                pl.col("customer_id").is_in(chunk_set)
+            ).collect()
+            result = {}
+            for row in df.iter_rows(named=True):
+                uid = int(row["customer_id"])
+                result[uid] = [int(a) for a in row["article_ids"]]
+            for uid in user_ids:
+                uid_int = int(uid)
+                if uid_int not in result:
+                    result[uid_int] = []
+            return result
+
+        def get_all_recall_meta(self, user_ids):
+            chunk_set = set(int(u) for u in user_ids)
+            df = self._meta_lazy.filter(
+                pl.col("customer_id").is_in(chunk_set)
+            ).collect()
+            result = {}
+            for row in df.iter_rows(named=True):
+                uid = int(row["customer_id"])
+                aid = int(row["article_id"])
+                result.setdefault(uid, {})[aid] = {
+                    "channel": row["channel"], "rank": int(row["rank"]),
+                }
+            return result
+
+    fusion = PrecomputedFusion(cands_path, meta_path)
 
     print("加载模型 ...")
     ranker = LGBMRanker()
@@ -117,22 +167,20 @@ def main():
         all_gt_users = sorted(gt.keys())
         rng = np.random.RandomState(RANDOM_SEED)
         n_eval = min(eval_n, len(all_gt_users))
-        # eval_ids 是 string，转为 int32 传给 _predict_loop
-        eval_ids_str = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
-        eval_ids = [str_to_int[u] for u in eval_ids_str if u in str_to_int]
-        print(f"评估用户: {len(eval_ids):,} / {len(all_gt_users):,} (mapped to int32)")
+        # customer_id 已转为 Int32，直接用 int 操作
+        eval_ids = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
+        print(f"评估用户: {len(eval_ids):,} / {len(all_gt_users):,}")
 
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
         submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
                                             top_k=TOP_K, target_users=set(eval_ids))
 
-        # int32 → string 回映射，用于 GT 匹配
+        # GT 用 Int32 key 匹配
         preds = {}
         for s in submissions_list:
-            uid_str = int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))
-            preds[uid_str] = [int(a) for a in s["prediction"].split()]
-        eval_gt = {u: gt[u] for u in eval_ids_str if u in gt}
+            preds[s["customer_id"]] = [int(a) for a in s["prediction"].split()]
+        eval_gt = {u: gt[u] for u in eval_ids if u in gt}
         eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
         map12 = round(mapk(eval_gt, eval_preds, k=12), 6)
 
@@ -152,10 +200,9 @@ def main():
         print(f"test.csv: {test_path}")
         print(f"总耗时: {time.time()-t0:.0f}s")
     else:
-        # 全量提交: string → int32 → _predict_loop → int32 → string
-        all_users_str = transactions["customer_id"].unique().to_list()
-        all_users = [str_to_int[u] for u in all_users_str if u in str_to_int]
-        print(f"全量用户: {len(all_users):,} (mapped to int32)")
+        # 全量提交: customer_id 已转为 Int32
+        all_users = sorted(transactions["customer_id"].unique().to_list())
+        print(f"全量用户: {len(all_users):,}")
 
         # ── 恢复模式: 跳过已完成用户 ──
         prev_submissions = []
