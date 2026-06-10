@@ -33,6 +33,8 @@ def main():
     p = argparse.ArgumentParser(description="预测")
     p.add_argument("--eval-users", "-n", type=int, default=None, help="评估用户数")
     p.add_argument("--full", action="store_true", help="全量提交模式")
+    p.add_argument("--resume-from", type=str, default=None,
+                   help="从已有 parquet 恢复，跳过已完成用户")
     args = p.parse_args()
 
     ensure_output_dir()
@@ -155,11 +157,26 @@ def main():
         all_users = [str_to_int[u] for u in all_users_str if u in str_to_int]
         print(f"全量用户: {len(all_users):,} (mapped to int32)")
 
+        # ── 恢复模式: 跳过已完成用户 ──
+        prev_submissions = []
+        if args.resume_from:
+            if not pathlib.Path(args.resume_from).exists():
+                print(f"错误: 恢复文件不存在: {args.resume_from}")
+                sys.exit(1)
+            prev_df = pl.read_parquet(args.resume_from).with_columns(
+                pl.col("customer_id").cast(pl.Int32))
+            completed = set(prev_df["customer_id"].to_list())
+            all_users = [u for u in all_users if u not in completed]
+            prev_submissions = prev_df.to_dicts()
+            print(f"恢复模式: 跳过 {len(completed):,} 已完成用户, 剩余 {len(all_users):,}")
+
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, all_users, top_k=TOP_K)
-        # 冷启动填充 target_users 用 int32
+        # 冷启动填充 target_users 用 int32 (仅对剩余用户)
         submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
                                             top_k=TOP_K, target_users=set(all_users))
+        # 合并恢复的旧结果
+        submissions_list = prev_submissions + submissions_list
         # int32 → string 回映射
         sub_list_str = [
             {**s, "customer_id": int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
