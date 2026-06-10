@@ -40,7 +40,6 @@
 | 命令 | 功能 |
 |------|------|
 | `python scripts/run_recall.py` | 运行所有通道召回脚本 (逐通道) |
-| `python scripts/recall_channels/convert_user_id.py` | user_id Utf8→Int32 转换+映射 |
 | `python scripts/recall_channels/apply_reranker.py` | 通道内 LightGBM 重排 |
 | `python scripts/fusion.py` | 融合召回缓存构建 (独立) |
 | `python scripts/prepare_features.py` | 重建 Feature Store |
@@ -68,7 +67,7 @@
 > **R001 — 双缓存隔离**：eval 脚本 MUST 只读 `output/cache/`，full 脚本 MUST 只读 `output/cache_full/`。两者永不可交叉。交叉 → 数据泄漏 → 全部指标无效。
 > → 详见 `docs/rules/data-integrity.md`
 
-> **R002-R004**：eval 脚本禁止 `full=True`、cache_full 仅白名单脚本可用（含 convert_user_id / apply_reranker）、通道变更后 MUST 重建缓存。
+> **R002-R004**：eval 脚本禁止 `full=True`、cache_full 仅白名单脚本可用（含 apply_reranker / prepare_features）、通道变更后 MUST 重建缓存。
 > → 详见 `docs/rules/data-integrity.md`
 
 ### 性能
@@ -107,7 +106,7 @@ assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','pri
 print('OK')
 "
 
-# 4. 缓存隔离检查 (eval 脚本不得引用 cache_full; 白名单: predict/fusion/run_recall/train/prepare_features/convert_user_id/apply_reranker)
+# 4. 缓存隔离检查 (eval 脚本不得引用 cache_full; 白名单: predict/fusion/run_recall/train/prepare_features/apply_reranker)
 grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
 # 必须返回空
 

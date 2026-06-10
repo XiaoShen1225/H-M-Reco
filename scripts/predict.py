@@ -51,11 +51,11 @@ def main():
     t0 = time.time()
     articles, customers, transactions = load_data()
 
-    # 加载 int32→string 映射 (convert_user_id.py 产出)
+    # 加载 int32→string 映射 (由 _base.py prepare_data 或 prepare_features.py 产出)
     import json
     MAP_PATH = os.path.join(cache_dirs["channel_cache_dir"], "user_id_map.json")
     if not os.path.exists(MAP_PATH):
-        print("错误: 未找到 user_id_map.json，请先运行 convert_user_id.py --all")
+        print("错误: 未找到 user_id_map.json，请先运行 run_recall.py")
         sys.exit(1)
     with open(MAP_PATH) as f:
         int_to_str = json.load(f)

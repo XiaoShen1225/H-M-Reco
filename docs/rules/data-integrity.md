@@ -13,7 +13,7 @@
 > **检测**：`grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py` 必须返回空。
 
 > **R003** — cache_full 使用白名单
-> **规则**：`cache_full/` 仅用于以下脚本：`predict.py --full`、`fusion.py --full`、`run_recall.py --full`、`train.py --full`、`prepare_features.py --full`、`convert_user_id.py --full --all`、`apply_reranker.py --full --all`。
+> **规则**：`cache_full/` 仅用于以下脚本：`predict.py --full`、`fusion.py --full`、`run_recall.py --full`、`train.py --full`、`prepare_features.py --full`、`apply_reranker.py --full --all`。
 > **原因**：其他任何脚本使用 cache_full 都会污染 eval 指标。
 > **检测**：`grep -rn "cache_full" scripts/` 的结果必须仅包含上述白名单脚本。
 

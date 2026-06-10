@@ -141,39 +141,35 @@ MAP@12 ≤ Recall@300（理论上限）
 ```
 Step 1: 构建通道 parquet (首次或通道代码变更后)
   各通道 recall_{name}.py → output/cache/recall_channels/{name}.parquet
-  注: 此时 parquet 中 user_id 为 Utf8 字符串
+  注: parquet 中 user_id 已在数据加载时转为 Int32 (无需额外转换步骤)
 
 Step 2: 训练通道内重排器
   rerank_eval.py → output/cache/channels/reranker/{name}_reranker_v2.pkl
 
-Step 3: user_id 类型转换 (新增)
-  convert_user_id.py --all → user_id Utf8→Int32, 保存映射到 user_id_map.parquet
-  覆盖原 parquet, user_id 列变为 Int32
-
-Step 4: 应用重排器（8 通道并行）
+Step 3: 应用重排器（8 通道并行）
   apply_reranker.py --all → 加载 Int32 parquet, 重排后写回
   apply_reranker.py -c <name> → 单通道重排
 
-Step 5: 评估各通道 Recall (可选)
+Step 4: 评估各通道 Recall (可选)
   eval_channels.py → 终端 R@100 / R@300
 
-Step 6: Optuna 调参
+Step 5: Optuna 调参
   tune_recall.py → output/tune_recall_best.json
 
-Step 7: 更新 experiment.py
+Step 6: 更新 experiment.py
   编辑 _CHANNEL_DEFS 的 budget/weight
 
-Step 8: 构建 Feature Store
+Step 7: 构建 Feature Store
   prepare_features.py → output/cache/features/
 
-Step 9: 构建融合召回缓存
+Step 8: 构建融合召回缓存
   fusion.py → output/cache/recall/
   fusion.py --full → output/cache_full/recall/
 
-Step 10: 训练 LightGBM
+Step 9: 训练 LightGBM
   train.py → output/lgb_model.txt
 
-Step 11: 验证 MAP@12
+Step 10: 验证 MAP@12
   validate.py → 采样验证
   validate.py --full → 全体验证买家评估
 ```
@@ -182,11 +178,11 @@ Step 11: 验证 MAP@12
 
 | 变更内容 | 需重跑的步骤 |
 |----------|-------------|
-| 修改某通道召回逻辑 | Step 1 (该通道) → Step 5 → Step 8 → Step 9 → Step 11 |
-| 仅修改 experiment.py 权重 | `fusion.py --full` → Step 11 |
-| 仅修改 LightGBM 特征/训练参数 | Step 8 → Step 10 → Step 11 |
-| 仅修改重排器 | Step 2 → Step 4 → Step 8 → Step 9 → Step 11 |
-| 首次运行或通道 parquet 重建后 | Step 3 (convert_user_id) → Step 4 (apply_reranker) |
+| 修改某通道召回逻辑 | Step 1 (该通道) → Step 4 → Step 7 → Step 8 → Step 10 |
+| 仅修改 experiment.py 权重 | `fusion.py --full` → Step 10 |
+| 仅修改 LightGBM 特征/训练参数 | Step 7 → Step 9 → Step 10 |
+| 仅修改重排器 | Step 2 → Step 3 → Step 7 → Step 8 → Step 10 |
+| 首次运行或通道 parquet 重建后 | Step 3 (apply_reranker) |
 
 ### 3.3 脚本分类（缓存隔离）
 
@@ -199,7 +195,6 @@ Step 11: 验证 MAP@12
 | `ab_sample.py` | **eval** | `cache/` | A/B 快速对比 |
 | `feat_shap_audit.py` | **eval** | `cache/` | SHAP 特征审计 |
 | `apply_reranker.py --all` | **both** | `cache/` 或 `cache_full/` | 通道内重排 (支持 --full) |
-| `convert_user_id.py --all` | **both** | `cache/` 或 `cache_full/` | user_id Utf8→Int32 (支持 --full) |
 | `fusion.py` | **both** | `cache/` 或 `cache_full/` | 融合召回缓存 (独立) |
 | `predict.py -n N` | **eval** | `cache/` | 评估模式预测 |
 | `predict.py --full` | **full** | `cache_full/` | Kaggle 提交 |
@@ -474,7 +469,8 @@ docs/
 
 | 日期 | 版本 | 变更 | 来源 |
 |------|------|------|------|
-| 2026-06-09 | 3.1 | user_id Utf8→Int32 全管线迁移：新增 convert_user_id.py + apply_reranker.py memmap 重排 + 下游 int32 适配 | 性能优化 |
+| 2026-06-09 | 3.1 | user_id Utf8→Int32 全管线迁移：apply_reranker.py memmap 重排 + 下游 int32 适配 | 性能优化 |
+| 2026-06-10 | 3.2 | user_id 转换前置到数据加载层：build_user_id_mapping() + convert_customer_ids() 替代 convert_user_id.py，移除独立转换步骤 | 架构优化 |
 | 2026-06-09 | 3.0 | 三层规范体系重构：规则抽取到 docs/rules/，CLAUDE.md 改为 Mature 摘要模式 | spec-harness-starter |
 | 2026-06-07 | 2.1 | 共现时间加权 + 视觉增强体系 + 通道重排器 | 开发迭代 |
 | 2026-06-06 | 2.0 | 确定性修复 + 双缓存隔离 + 指标定义 | 基线修复 |

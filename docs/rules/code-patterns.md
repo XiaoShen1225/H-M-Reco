@@ -10,7 +10,7 @@
 ## P0 — 违反导致功能异常
 
 > **R206** — user_id Int32 全管线一致性
-> **规则**：`convert_user_id.py` 执行后，所有 parquet 的 `user_id` 列为 Int32。下游所有代码（fusion.py / training.py / features.py / pipeline.py）MUST 以 `int` 类型操作 user_id，禁止 `str(uid)` 转换。GT 字典需双键兼容（`gt.get(str(u), gt.get(u, set()))`）以适配过渡期。
+> **规则**：数据加载后所有 parquet 的 `user_id`/`customer_id` 列为 Int32。下游所有代码（fusion.py / training.py / features.py / pipeline.py）MUST 以 `int` 类型操作 user_id，禁止 `str(uid)` 转换。
 > **原因**：Utf8→Int32 是解决 OOM 的根本方案。混合使用 → join key 不匹配 → 静默丢失数据。
 > **检测**：`grep -rn "str(uid)\|str(u)\|customer_id.*Utf8" src/hm_recommender/` 审查是否有字符串回退。
 

@@ -70,6 +70,6 @@
 > **检测**：审查 `np.lexsort` 调用上下文，确认输入数组行数 < 10M 或已分块。
 
 > **R111** — user_id MUST 使用 Int32
-> **规则**：全管线 user_id 统一使用 Int32（0-based sequential code）。转换入口：`convert_user_id.py`（从 customers.csv 生成映射）。所有下游代码（fusion/training/features/pipeline）MUST 以 int 操作 user_id。
+> **规则**：全管线 user_id 统一使用 Int32（0-based sequential code）。转换入口：数据加载时通过 `build_user_id_mapping()` + `convert_customer_ids()` 一次性完成。所有下游代码 MUST 以 int 操作 user_id。
 > **原因**：Utf8 user_id 在 137M 行 parquet 中占额外 40+ bytes/行，字符串 join/sort 消耗 3-5× 内存。Int32 固定 4 bytes/行，且 numpy 原生支持。
 > **检测**：`grep -rn "pl.Utf8.*customer_id\|str(uid)" src/hm_recommender/` 审查是否有残留字符串转换。

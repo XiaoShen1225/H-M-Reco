@@ -64,7 +64,7 @@ def main():
         print("\n[Phase 1] 逐通道召回 → 缓存")
         for ch_name in CHANNELS:
             run_channel(ch_name, args.users, args.force, args.sample, args.full)
-        print("\n[!] 通道 parquet 仍为 Utf8 user_id，需运行 convert_user_id.py --all 转换")
+        print("\n[Phase 1] 完成 — 通道 parquet 已使用 Int32 user_id")
     else:
         print("\n[Phase 1] 跳过 (--skip-channels)")
 

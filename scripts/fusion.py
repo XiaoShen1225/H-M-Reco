@@ -7,7 +7,7 @@
     python scripts/fusion.py -n 5000          # 采样 5000 用户
     python scripts/fusion.py --full -n 50000  # 生产模式 50000 用户
 
-前置条件: 通道 parquet 已完成 user_id Utf8→Int32 转换 (convert_user_id.py --all)
+前置条件: 通道 parquet 已使用 Int32 user_id (由 _base.py prepare_data 转换)
 """
 import sys, os, time, argparse
 
@@ -40,7 +40,7 @@ def main():
         ch_path = os.path.join(ch_cache_dir, f"{ch}.parquet")
         if not os.path.exists(ch_path):
             print(f"错误: 通道 parquet 不存在: {ch_path}")
-            print(f"请先运行 run_recall.py 生成通道缓存，然后运行 convert_user_id.py --all")
+            print(f"请先运行 run_recall.py 生成通道缓存")
             sys.exit(1)
 
     # 加载通道 → 融合器

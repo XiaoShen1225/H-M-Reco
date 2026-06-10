@@ -161,7 +161,7 @@ def build_user_id_mapping(customers_df=None, save_dir=None):
     """从 customers 表构建 Utf8↔Int32 双向映射。
 
     用 Polars Categorical 编码为每个 customer_id 分配 0..N-1 的 Int32 码。
-    与 convert_user_id.py 逻辑一致，可替代独立脚本。
+    与旧版 convert_user_id.py 逻辑一致，已替代独立脚本。
 
     Parameters
     ----------
@@ -237,7 +237,7 @@ def load_user_id_mapping(cache_dir):
     map_path = os.path.join(cache_dir, "user_id_map.json")
     if not os.path.exists(map_path):
         raise FileNotFoundError(
-            f"未找到 {map_path}，请先调用 build_user_id_mapping() 或 convert_user_id.py"
+            f"未找到 {map_path}，请先调用 build_user_id_mapping() 并重建数据"
         )
     with open(map_path) as f:
         int_to_str = json.load(f)
