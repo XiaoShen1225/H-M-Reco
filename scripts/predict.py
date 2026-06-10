@@ -51,6 +51,17 @@ def main():
     t0 = time.time()
     articles, customers, transactions = load_data()
 
+    # 加载 int32→string 映射 (convert_user_id.py 产出)
+    import json
+    MAP_PATH = os.path.join(cache_dirs["channel_cache_dir"], "user_id_map.json")
+    if not os.path.exists(MAP_PATH):
+        print("错误: 未找到 user_id_map.json，请先运行 convert_user_id.py --all")
+        sys.exit(1)
+    with open(MAP_PATH) as f:
+        int_to_str = json.load(f)
+    str_to_int = {v: int(k) for k, v in int_to_str.items()}
+    print(f"  user_id 映射: {len(int_to_str):,} 条目")
+
     from datetime import timedelta
     max_date = transactions["t_dat"].max()
     valid_start = max_date - timedelta(days=7)
@@ -104,18 +115,22 @@ def main():
         all_gt_users = sorted(gt.keys())
         rng = np.random.RandomState(RANDOM_SEED)
         n_eval = min(eval_n, len(all_gt_users))
-        eval_ids = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
-        print(f"评估用户: {n_eval:,} / {len(all_gt_users):,}")
+        # eval_ids 是 string，转为 int32 传给 _predict_loop
+        eval_ids_str = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
+        eval_ids = [str_to_int[u] for u in eval_ids_str if u in str_to_int]
+        print(f"评估用户: {len(eval_ids):,} / {len(all_gt_users):,} (mapped to int32)")
 
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
         submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
                                             top_k=TOP_K, target_users=set(eval_ids))
 
+        # int32 → string 回映射，用于 GT 匹配
         preds = {}
         for s in submissions_list:
-            preds[s["customer_id"]] = [int(a) for a in s["prediction"].split()]
-        eval_gt = {u: gt[u] for u in eval_ids if u in gt}
+            uid_str = int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))
+            preds[uid_str] = [int(a) for a in s["prediction"].split()]
+        eval_gt = {u: gt[u] for u in eval_ids_str if u in gt}
         eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
         map12 = round(mapk(eval_gt, eval_preds, k=12), 6)
 
@@ -128,15 +143,29 @@ def main():
             print(f"MAP@12: {map12:.6f}")
 
         test_path = f"{OUTPUT_DIR}/test.csv"
-        pl.DataFrame(submissions_list).write_csv(test_path)
+        # test.csv 也用 string customer_id
+        test_sub = [{**s, "customer_id": int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
+                    for s in submissions_list]
+        pl.DataFrame(test_sub).write_csv(test_path)
         print(f"test.csv: {test_path}")
         print(f"总耗时: {time.time()-t0:.0f}s")
     else:
-        all_users = transactions["customer_id"].unique().to_list()
+        # 全量提交: string → int32 → _predict_loop → int32 → string
+        all_users_str = transactions["customer_id"].unique().to_list()
+        all_users = [str_to_int[u] for u in all_users_str if u in str_to_int]
+        print(f"全量用户: {len(all_users):,} (mapped to int32)")
+
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, all_users, top_k=TOP_K)
-        submissions_list = _cold_start_fill(submissions_list, customers, history, fusion, top_k=TOP_K)
-        sub_df = pl.DataFrame(submissions_list)
+        # 冷启动填充 target_users 用 int32
+        submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
+                                            top_k=TOP_K, target_users=set(all_users))
+        # int32 → string 回映射
+        sub_list_str = [
+            {**s, "customer_id": int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
+            for s in submissions_list
+        ]
+        sub_df = pl.DataFrame(sub_list_str)
         path = f"{OUTPUT_DIR}/Submission.csv"
         sub_df.write_csv(path)
         print(f"Submission: {path} ({len(sub_df):,} 用户)")

@@ -202,11 +202,11 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         del channel_results
 
         uid_list, aid_list = [], []
-        for uid_str, aids in cands_dict.items():
+        for uid_int, aids in cands_dict.items():
             if not aids:
                 continue
             for aid in aids:
-                uid_list.append(uid_str)
+                uid_list.append(uid_int)
                 aid_list.append(int(aid))
         del cands_dict
         if not uid_list:
@@ -296,10 +296,19 @@ def _cold_start_fill(submissions: list[dict], customers, history, fusion, top_k:
                      target_users: set | None = None) -> list[dict]:
     """冷启动填充：补齐 submissions 中缺失的用户。
 
-    target_users: 只补这个集合中的用户（None=所有 customers）。评估模式传入采样用户集合。
+    target_users: 只补这个集合中的用户（None=所有 customers）。支持 int32 或 string。
     """
-    src = target_users if target_users is not None else set(
-        str(u) for u in customers["customer_id"].unique().to_list())
+    # 归一化 target_users 类型，与 submissions 的 customer_id 类型一致
+    if target_users is not None:
+        sample_uid = submissions[0]["customer_id"] if submissions else None
+        if sample_uid is not None and isinstance(sample_uid, int):
+            target_users = {int(u) for u in target_users}
+        else:
+            target_users = {str(u) for u in target_users}
+        src = target_users
+    else:
+        src = set(str(u) for u in customers["customer_id"].unique().to_list())
+
     predicted_ids = set(s["customer_id"] for s in submissions)
     missing_ids = src - predicted_ids
     if not missing_ids:
