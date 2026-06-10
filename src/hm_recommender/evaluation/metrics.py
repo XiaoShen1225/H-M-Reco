@@ -25,7 +25,7 @@ def ground_truth_from_transactions(transactions):
             .agg(pl.col("article_id").unique())
         )
         return {
-            str(row[0]): set(int(a) for a in row[1])
+            row[0]: set(int(a) for a in row[1])
             for row in result.iter_rows()
         }
     # Pandas fallback
