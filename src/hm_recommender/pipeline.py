@@ -213,7 +213,10 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
             pos = chunk_end
             continue
 
-        pairs = pl.DataFrame({"customer_id": uid_list, "article_id": aid_list})
+        pairs = pl.DataFrame({
+            "customer_id": pl.Series("customer_id", uid_list, dtype=pl.Int32),
+            "article_id": pl.Series("article_id", aid_list, dtype=pl.Int32),
+        })
         n_pairs_chunk = len(pairs)
         del uid_list, aid_list
         total_pairs += n_pairs_chunk
