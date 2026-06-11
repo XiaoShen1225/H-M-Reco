@@ -59,7 +59,7 @@ class PriceRangeRecall(AbstractRecallChannel):
             .group_by(["_bucket", "article_id"])
             .len()
             .sort(["_bucket", "len"], descending=[False, True])
-            .collect(streaming=True)
+            .collect()
         )
         self._bucket_hot = {}
         for b in range(n_buckets):
@@ -75,7 +75,7 @@ class PriceRangeRecall(AbstractRecallChannel):
         else:
             self._uid_map = {}
         for row in user_price.iter_rows(named=True):
-            uid_int = str(row["customer_id"])
+            uid_int = int(row["customer_id"])
             if user_index is not None:
                 int_uid = user_index.uid_map.get(uid_int)
                 if int_uid is None:
@@ -128,7 +128,7 @@ class PriceRangeRecall(AbstractRecallChannel):
         return self._n_buckets - 1
 
     def recall_one(self, user_id: str | None = None, k: int = 40) -> list[int]:
-        uid = str(user_id) if user_id is not None else None
+        uid = int(user_id) if user_id is not None else None
         int_uid = self._uid_map.get(uid) if uid else None
         pref = self._user_bucket.get(int_uid) if int_uid is not None else None
 

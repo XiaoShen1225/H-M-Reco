@@ -43,11 +43,11 @@ class RepurchaseRecall(AbstractRecallChannel):
             )
             .group_by("customer_id")
             .agg([pl.col("article_id"), pl.col("_days_ago")])
-            .collect(streaming=True)
+            .collect()
         )
         uid_idx = 0
         for row in ug.iter_rows(named=True):
-            uid_int = str(row["customer_id"])
+            uid_int = int(row["customer_id"])
             items = row["article_id"]
             days = row["_days_ago"]
             cnt = Counter()
@@ -73,7 +73,7 @@ class RepurchaseRecall(AbstractRecallChannel):
         logger.info(f"  RepurchaseRecall: {len(self._user_items)} 用户")
 
     def recall_one(self, user_id: str, k: int = 30) -> list[int]:
-        int_uid = self._uid_map.get(str(user_id))
+        int_uid = self._uid_map.get(int(user_id))
         if int_uid is None:
             return self._global_pop[:k]
         arr = self._user_items[int_uid]

@@ -410,9 +410,7 @@ class MultiRecallFusion:
                             track_meta=True, fusion_strategy="weighted_rrf"):
         """从逐通道 parquet 缓存构建 MultiRecallFusion（跳过 recall_many 调用）。
 
-        channel_cache_dir: cache/recall_channels/ 目录，包含 {channel}.parquet 文件
-        budgets: 可选，覆盖默认 budget 分配；同时用于过滤通道（只加载 budgets 中存在的通道）
-        weights: 可选，若未提供 budgets 则用 weights 的 key 过滤
+        优先加载 {channel}_reranked.parquet，不存在时回退到 {channel}.parquet。
         """
         import os as _os
 
@@ -423,17 +421,30 @@ class MultiRecallFusion:
         elif weights:
             allowed = set(weights.keys())
 
+        # 扫描目录：区分 _reranked.parquet 和原始 .parquet
+        all_files = [f for f in _os.listdir(channel_cache_dir) if f.endswith(".parquet")]
+        reranked = set()
+        originals = {}
+        for f in all_files:
+            if f.endswith("_reranked.parquet"):
+                ch_name = f.replace("_reranked.parquet", "")
+                if allowed is None or ch_name in allowed:
+                    reranked.add(ch_name)
+            else:
+                ch_name = f.replace(".parquet", "")
+                originals[ch_name] = f
+
         channels = {}
-        for f in sorted(_os.listdir(channel_cache_dir)):
-            if not f.endswith(".parquet"):
-                continue
-            ch_name = f.replace(".parquet", "")
+        for ch_name, f in sorted(originals.items()):
             if allowed is not None and ch_name not in allowed:
-                logger.info(f"  跳过未启用通道: {ch_name}")
                 continue
+            # 优先用 _reranked.parquet
+            if ch_name in reranked:
+                f = f"{ch_name}_reranked.parquet"
             ch_path = _os.path.join(channel_cache_dir, f)
             channels[ch_name] = CachedChannel(ch_name, ch_path)
-            logger.info(f"  加载通道缓存: {ch_name} ← {ch_path}")
+            tag = "(reranked)" if ch_name in reranked else ""
+            logger.info(f"  加载通道缓存: {ch_name} ← {ch_path} {tag}")
 
         if not channels:
             raise FileNotFoundError(f"未找到通道缓存文件: {channel_cache_dir}")

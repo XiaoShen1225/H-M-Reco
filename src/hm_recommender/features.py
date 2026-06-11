@@ -1178,9 +1178,12 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if self._user_cat_flat_df is not None or self._user_cat_flat_dir is not None:
             if self._user_cat_flat_dir is not None:
                 cat_path = os.path.join(self._user_cat_flat_dir, "product_type_name.parquet")
-                type_hist = pl.read_parquet(cat_path)
+                type_hist = pl.read_parquet(cat_path).with_columns(
+                    pl.col("customer_id").cast(pl.Int32))
             else:
-                type_hist = self._user_cat_flat_df.filter(pl.col("cat_col") == "product_type_name").collect()
+                type_hist = self._user_cat_flat_df.filter(
+                    pl.col("cat_col") == "product_type_name").collect(
+                    ).with_columns(pl.col("customer_id").cast(pl.Int32))
             if len(type_hist) > 0:
                 user_total = type_hist.group_by("customer_id").agg(
                     pl.col("cnt").sum().alias("_total"))
@@ -1331,6 +1334,34 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         feats = self._compute_cheap_features(n, channel_ranks, *arrs)
 
         return feats, channels
+
+    def build_cheap_features_batched(self, pairs_df):
+        """批量廉价特征计算（跨通道共享 join）。
+
+        pairs_df: 含 customer_id, article_id, channel, rank 列（多通道合并后的大表）。
+        rank 已是 per-channel 位置，所有通道共用同一公式。
+        返回: (feats_array(n,19), channel_arr(n,), joined_df)
+        """
+        if self._cheap_item_lookup is None:
+            self._build_cheap_lookups()
+
+        pairs = pairs_df.select([
+            pl.col("customer_id").cast(pl.Int32),
+            pl.col("article_id").cast(pl.Int32),
+            pl.col("channel"),
+            pl.col("rank").cast(pl.Int32),
+        ])
+        n = len(pairs)
+
+        pairs = pairs.join(self._cheap_item_lookup, on="article_id", how="left")
+        pairs = pairs.join(self._cheap_user_lookup, on="customer_id", how="left")
+
+        channel_arr = pairs["channel"].to_numpy()
+        rank_arr = pairs["rank"].to_numpy().astype(np.float32)
+        arrs = self._extract_cheap_arrays(pairs)
+        feats = self._compute_cheap_features(n, rank_arr, *arrs)
+
+        return feats, channel_arr, pairs
 
     def build_cheap_features_for_channel(self, pairs_df, ranks):
         """计算 19 廉价特征（逐通道重排专用，无需 recall_meta）。

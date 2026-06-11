@@ -162,17 +162,31 @@ def cv_significance_test(fold_scores, baseline_scores=None, alpha=0.05):
 
 
 def recall_at_k(actual, predicted, k=100):
-    """Recall @ K — 所有 actual 用户参与评估，缺失预测得 0"""
+    """Recall @ K — 所有 actual 用户参与评估，缺失预测得 0
+
+    predicted: dict {uid: [aid]} 或 pl.DataFrame [customer_id, article_ids(list)]
+    """
     if not actual:
         return 0.0
+
+    # Polars DataFrame 路径：不构建全量中间 dict，逐行流式构建仅 GT 用户的轻量 lookup
+    if type(predicted).__module__ == 'polars':
+        pred_lookup = {}
+        for row in predicted.iter_rows():
+            uid = row[0]
+            if uid in actual:
+                pred_lookup[uid] = row[1]  # list[Int32]，免去 named=True + list() 双重拷贝
+    else:
+        pred_lookup = predicted
+
     recalls = []
     for uid in actual:
         actual_items = actual[uid]
         if len(actual_items) == 0:
             continue
-        if uid in predicted:
-            pred_items = set(list(predicted[uid])[:k])
-            recalls.append(len(pred_items & actual_items) / len(actual_items))
-        else:
+        pred_items = pred_lookup.get(uid)
+        if pred_items is None:
             recalls.append(0.0)
+        else:
+            recalls.append(len(set(pred_items[:k]) & actual_items) / len(actual_items))
     return np.mean(recalls) if recalls else 0.0

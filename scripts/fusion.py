@@ -116,11 +116,18 @@ def main():
     # ── Recall 评估 ──
     if not args.full:
         print("[3/3] Recall@k 评估 ...")
-        from hm_recommender.data.loader import load_data
+        from hm_recommender.data.loader import load_data, convert_customer_ids
         from hm_recommender.data import TransactionCleaner
         from hm_recommender.evaluation import ground_truth_from_transactions, recall_at_k
 
+        import json
+        map_path = os.path.join(ch_cache_dir, "user_id_map.json")
+        with open(map_path) as f:
+            int_to_str = json.load(f)
+        str_to_int = {v: int(k) for k, v in int_to_str.items()}
+
         _, _, transactions = load_data()
+        transactions = convert_customer_ids(transactions, str_to_int)
         max_date = transactions["t_dat"].max()
         from datetime import timedelta
         valid_start = max_date - timedelta(days=7)

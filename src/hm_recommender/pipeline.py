@@ -76,7 +76,12 @@ def _simple_holdout_split(samples: pl.DataFrame, valid_txn: pl.DataFrame,
     valid_dates = sorted(valid_txn["t_dat"].unique().to_list())
     split_day = valid_dates[max(1, int(len(valid_dates) * (1 - valid_frac))) - 1]
     valid_late = valid_txn.filter(pl.col("t_dat") > split_day)
-    holdout_users = set(str(u) for u in valid_late["customer_id"].unique().to_list())
+    # 统一转为 int：customer_id 可能是 Utf8 或 Int32，str(u) 会破坏 Int32 类型匹配
+    _raw = valid_late["customer_id"].unique().to_list()
+    try:
+        holdout_users = set(int(u) for u in _raw)
+    except (ValueError, TypeError):
+        holdout_users = set(str(u) for u in _raw)
     holdout_list = list(holdout_users)
 
     if len(holdout_list) >= min_valid:
@@ -120,16 +125,119 @@ def _rerank_channel_results(ch_name, results, feat_builder, reranker_model):
     return {row[0]: list(row[1]) for row in grouped.iter_rows()}
 
 
+def _rerank_channels_batched(channel_results, feat_builder, channel_rerankers):
+    """跨通道批量重排 + 全通道 parquet 写入准备。
+
+    全部通道的 {uid: [aids]} → 合并为一张大表（含 channel 列标记归属）
+    → 有重排器的通道：1 次 join + 1 次特征计算 → 各自模型打分
+    → 无重排器的通道：透传，rank 保持原始顺序
+    → 返回 (channel_results, parquet_dfs)
+    """
+    # 1. 合并全部通道为一张大表
+    rows = []
+    all_channels = list(channel_results.keys())
+    for ch_name in all_channels:
+        results = channel_results[ch_name]
+        if not results:
+            continue
+        for uid, items in results.items():
+            for rank, aid in enumerate(items):
+                rows.append({
+                    "customer_id": uid,
+                    "article_id": int(aid),
+                    "channel": ch_name,
+                    "rank": rank,
+                })
+
+    if not rows:
+        return channel_results, {}
+
+    pairs_all = pl.DataFrame(rows, schema={
+        "customer_id": pl.Int32, "article_id": pl.Int32,
+        "channel": pl.Utf8, "rank": pl.Int32,
+    }, orient="row")
+
+    # 2. 分离有重排器和无重排器的通道
+    rerank_channels = [ch for ch in all_channels if ch in channel_rerankers]
+    pass_through = [ch for ch in all_channels if ch not in channel_rerankers]
+
+    parquet_dfs = {}
+
+    # 3. 有重排器通道：批量特征计算 + 各自打分
+    if rerank_channels:
+        rerank_pairs = pairs_all.filter(pl.col("channel").is_in(rerank_channels))
+        if len(rerank_pairs) > 0:
+            feats, channel_arr, joined = feat_builder.build_cheap_features_batched(
+                rerank_pairs)
+
+            for ch_name in rerank_channels:
+                mask = channel_arr == ch_name
+                if not mask.any():
+                    continue
+                idx = np.where(mask)[0]
+                ch_feats = feats[idx]
+                model = channel_rerankers[ch_name]
+                scores = model.predict_proba(ch_feats)[:, 1]
+
+                ch_pairs = joined.filter(pl.col("channel") == ch_name).select([
+                    "customer_id", "article_id"
+                ])
+                ranked = (
+                    ch_pairs
+                    .with_columns(pl.Series("_score", scores))
+                    .sort("_score", descending=True)
+                    .group_by("customer_id")
+                    .agg(pl.col("article_id"))
+                )
+                channel_results[ch_name] = {
+                    row[0]: list(row[1]) for row in ranked.iter_rows()
+                }
+
+                # 构建 parquet-ready DF（按用户+新 rank）
+                ranked_with_rank = (
+                    ch_pairs
+                    .with_columns(pl.Series("_score", scores))
+                    .sort("_score", descending=True)
+                    .with_columns(
+                        pl.col("_score").rank(descending=True)
+                        .over(partition_by="customer_id")
+                        .cast(pl.Int32)
+                        .alias("rank")
+                    )
+                    .select([
+                        pl.col("customer_id").alias("user_id"),
+                        pl.col("article_id"),
+                        pl.col("rank"),
+                    ])
+                )
+                parquet_dfs[ch_name] = ranked_with_rank
+
+    # 4. 无重排器通道：透传原始顺序
+    for ch_name in pass_through:
+        ch_pairs = pairs_all.filter(pl.col("channel") == ch_name)
+        if len(ch_pairs) == 0:
+            continue
+        pass_df = ch_pairs.select([
+            pl.col("customer_id").alias("user_id"),
+            pl.col("article_id"),
+            (pl.col("rank") + 1).cast(pl.Int32).alias("rank"),
+        ])
+        parquet_dfs[ch_name] = pass_df
+
+    return channel_results, parquet_dfs
+
+
 def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12,
-                  chunk_users: int = None, channel_rerankers: dict | None = None
+                  chunk_users: int = None, channel_rerankers: dict | None = None,
+                  save_reranked_dir: str | None = None
                   ) -> tuple[list[dict], int]:
-    """分块召回+预测：逐通道召回 → 逐通道重排(并行) → 融合 → 精排 → top-12
+    """分块召回+预测：逐通道召回 → 批量重排 → 融合 → 精排 → top-12
 
     目标: 每块 ~2M pairs（控制特征矩阵在 ~1.2 GB 以内）。
     channel_rerankers: {channel_name: sklearn_model}，有模型的通道先重排再融合。
+    save_reranked_dir: 若提供，将每通道重排结果写入 {channel}_reranked.parquet。
     """
     import os, tempfile, shutil
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     MAX_PAIRS_PER_CHUNK = 1_350_000  # Win/Polars 1.41.2: 1.5M 对以上可能 segfault
     MIN_CHUNK_USERS = 500
@@ -150,12 +258,13 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         chunk_users = max(MIN_CHUNK_USERS, min(MAX_CHUNK_USERS,
                          MAX_PAIRS_PER_CHUNK // EST_PAIRS_PER_USER))
 
-    # 确保 cheap lookups 在主线程初始化（避免多线程竞态）
+    # 确保 cheap lookups 在主线程初始化
     if channel_rerankers and feat_builder._cheap_item_lookup is None:
         feat_builder._build_cheap_lookups()
 
     sub_tmpdir = tempfile.mkdtemp()
     sub_part_paths = []
+    reranked_accum = {}  # {ch_name: [df_chunk, ...]} 累积重排结果用于 parquet 写入
     total_pairs = 0
     n_chunks = 0
     t_start = time.time()
@@ -171,27 +280,16 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         # ── Phase 1: 逐通道召回（并行）──
         channel_results = fusion.recall_channels_separately(chunk, parallel=True)
 
-        # ── Phase 2: 逐通道重排（并行）──
+        # ── Phase 2: 批量重排（全通道一次 join + 特征计算）──
         t_cheap = time.time()
         if channel_rerankers:
-            rerank_tasks = {}
-            for ch_name, results in channel_results.items():
-                if ch_name in channel_rerankers and results:
-                    rerank_tasks[ch_name] = (results, channel_rerankers[ch_name])
-
-            if rerank_tasks:
-                def _rerank(name_results_model):
-                    name, (results, model) = name_results_model
-                    return name, _rerank_channel_results(name, results, feat_builder, model)
-
-                with ThreadPoolExecutor(max_workers=min(len(rerank_tasks), 8)) as ex:
-                    futures = {ex.submit(_rerank, item): item[0]
-                              for item in rerank_tasks.items()}
-                    for f in as_completed(futures):
-                        ch_name, reranked = f.result()
-                        channel_results[ch_name] = reranked
-
-                logger.info(f"    重排: {len(rerank_tasks)} 通道 ({time.time()-t_cheap:.1f}s)")
+            channel_results, parquet_dfs = _rerank_channels_batched(
+                channel_results, feat_builder, channel_rerankers)
+            for ch_name, df in parquet_dfs.items():
+                if ch_name not in reranked_accum:
+                    reranked_accum[ch_name] = []
+                reranked_accum[ch_name].append(df)
+            logger.info(f"    重排: {len(parquet_dfs)} 通道 ({time.time()-t_cheap:.1f}s)")
         else:
             t_cheap = 0
 
@@ -287,6 +385,17 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
     else:
         submissions = []
     shutil.rmtree(sub_tmpdir, ignore_errors=True)
+
+    # 写入 per-channel _reranked.parquet（含非重排通道的原始 rank 透传）
+    if save_reranked_dir and reranked_accum:
+        os.makedirs(save_reranked_dir, exist_ok=True)
+        for ch_name, dfs in reranked_accum.items():
+            ch_df = pl.concat(dfs)
+            out_path = os.path.join(save_reranked_dir, f"{ch_name}_reranked.parquet")
+            ch_df.write_parquet(out_path, compression="zstd")
+        logger.info(f"  Per-channel reranked parquet → {save_reranked_dir}/ "
+                    f"({len(reranked_accum)} 通道)")
+
     return submissions, total_pairs
 
 
@@ -435,16 +544,13 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         assert MultiRecallFusion.recall_cache_exists(fold_cache_dir), \
             f"召回缓存不存在: {fold_cache_dir}\n请先运行: python scripts/run_recall.py"
         logger.info(f"  召回缓存命中: {fold_cache_dir}")
-        # 使用 lazy scan 避免一次性加载全量 dict（节省 ~4.3GB 峰值）
         cands_lazy, meta_lazy = MultiRecallFusion.scan_recall_cache(fold_cache_dir)
-        # 计算 recall 需要 dict（一次性 collect，用完释放）
+        # recall 计算：直接传 Polars DataFrame，免去中间 dict
         cands_for_recall = cands_lazy.collect()
-        recall_dict = {row["customer_id"]: list(row["article_ids"])
-                       for row in cands_for_recall.iter_rows(named=True)}
-        recall_100 = recall_at_k(gt, recall_dict, k=100)
-        recall_300 = recall_at_k(gt, recall_dict, k=300)
-        recall_500 = recall_at_k(gt, recall_dict, k=500)
-        del cands_for_recall, recall_dict
+        recall_100 = recall_at_k(gt, cands_for_recall, k=100)
+        recall_300 = recall_at_k(gt, cands_for_recall, k=300)
+        recall_500 = recall_at_k(gt, cands_for_recall, k=500)
+        del cands_for_recall
         gc.collect()
         logger.info(f"  Recall@100={recall_100:.4f}  Recall@300={recall_300:.4f}  Recall@500={recall_500:.4f} (from cache)")
 

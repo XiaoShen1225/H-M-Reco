@@ -105,7 +105,7 @@ class Item2VecRecall(AbstractRecallChannel):
     def recall_one(self, user_id: str, k: int | None = None) -> list[int]:
         if k is None:
             k = self._top_k
-        return self.recall_many([user_id], k=k).get(str(user_id), self._global_pop[:k])
+        return self.recall_many([user_id], k=k).get(int(user_id), self._global_pop[:k])
 
     def recall_many(self, user_ids: list, k: int | None = None) -> dict[str, list[int]]:
         if k is None:

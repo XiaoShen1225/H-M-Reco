@@ -100,7 +100,7 @@ class UserProfileRecall(AbstractRecallChannel):
             h_with_profile.group_by(["_profile", "article_id"])
             .len()
             .sort(["_profile", "len"], descending=[False, True])
-            .collect(streaming=True)
+            .collect()
         )
         for pk, group in profile_pop_df.group_by("_profile"):
             if isinstance(group, pl.DataFrame):
@@ -114,7 +114,7 @@ class UserProfileRecall(AbstractRecallChannel):
             .group_by(["_profile", "article_id"])
             .len()
             .sort(["_profile", "len"], descending=[False, True])
-            .collect(streaming=True)
+            .collect()
         )
         for pk, group in profile_trend_df.group_by("_profile"):
             if isinstance(group, pl.DataFrame):
@@ -130,7 +130,7 @@ class UserProfileRecall(AbstractRecallChannel):
         self.history = None
 
     def recall_one(self, user_id: str, k: int = 200) -> list[int]:
-        int_uid = self._uid_map.get(str(user_id))
+        int_uid = self._uid_map.get(int(user_id))
         if int_uid is None:
             return self._global_pop[:k]
         profile = self._user_profiles.get(int_uid, -1)

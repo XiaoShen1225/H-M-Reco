@@ -73,7 +73,7 @@ class CandidateGenerator(AbstractRecallChannel):
         for batch in history_cols.iter_slices(BATCH):
             joined = batch.join(art_attrs, on="article_id", how="inner")
             for row in joined.iter_rows(named=True):
-                cid = str(row["customer_id"])
+                cid = int(row["customer_id"])
                 ptype = str(row["product_type_name"]) if row["product_type_name"] else ""
                 igroup = str(row["index_group_name"]) if row["index_group_name"] else ""
 
@@ -109,7 +109,7 @@ class CandidateGenerator(AbstractRecallChannel):
     _cold_start_warned = False
 
     def recall_one(self, user_id: str, k: int = 500) -> list[int]:
-        int_uid = self._uid_map.get(str(user_id))
+        int_uid = self._uid_map.get(int(user_id))
         if int_uid is None:
             if not CandidateGenerator._cold_start_warned:
                 logger.warning("部分用户无历史记录，使用冷启动兜底 (仅警告一次)")

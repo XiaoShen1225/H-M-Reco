@@ -20,6 +20,7 @@ import polars as pl
 import numpy as np
 import pickle
 import threading
+import warnings
 
 BATCH_SIZE = 1_000_000
 SORT_LOCK = threading.Lock()  # 串行化多个通道的排序阶段，避免内存峰值叠加
@@ -29,6 +30,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--channel", "-c", default=None, help="单个通道名")
 parser.add_argument("--all", action="store_true", help="全部活跃通道")
 parser.add_argument("--full", action="store_true", help="生产模式: 操作 cache_full/")
+parser.add_argument("--force", "-f", action="store_true", help="强制覆盖已存在的 _reranked.parquet")
 args = parser.parse_args()
 
 cache_dir = get_cache_dirs(full=args.full)
@@ -170,7 +172,8 @@ print(f"  准备完成 ({time.time()-t0:.0f}s)")
 # ═══════════════════════════════════════════════
 
 def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
-                         default_us, md_ns_int, main_groups, basic_colours, batch_size):
+                         default_us, md_ns_int, main_groups, basic_colours, batch_size,
+                         force=False):
     """重排单个通道 parquet，返回 (ch, msg)。"""
     model_path = os.path.join(model_dir, f"{ch}_reranker_v2.pkl")
     if not os.path.exists(model_path):
@@ -182,9 +185,10 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
     if not os.path.exists(parquet_path):
         return ch, f"跳过: parquet 不存在 ({parquet_path})"
 
-    backup_path = parquet_path.replace(".parquet", "_orig.parquet")
-    if os.path.exists(backup_path):
-        return ch, "跳过: 已重排 (备份存在)"
+    reranked_path = parquet_path.replace(".parquet", "_reranked.parquet")
+    if os.path.exists(reranked_path) and not os.path.exists(parquet_path.replace(".parquet", "_uids.dat")):
+        if not force:
+            return ch, "跳过: 已重排 (--force 覆盖)"
 
     t0 = time.time()
 
@@ -313,7 +317,9 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
                 feats[i, 12] = 0.0
             feats[i, 18] = trend_ratio[i] * feats[i, 10]
 
-        all_scores[start:end] = model.predict_proba(feats)[:, 1]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="X does not have valid feature names")
+            all_scores[start:end] = model.predict_proba(feats)[:, 1]
         all_scores.flush()
         with open(ckpt_batch_path, 'w') as f:
             f.write(str(b))
@@ -344,10 +350,6 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
 
         del score_sorted, boundaries; gc.collect()
 
-        backup_path = parquet_path.replace(".parquet", "_orig.parquet")
-        if not os.path.exists(backup_path):
-            os.rename(parquet_path, backup_path)
-
         out_df = pl.DataFrame({
             "user_id": uid_sorted,
             "article_id": aid_sorted,
@@ -357,7 +359,7 @@ def _rerank_one_channel(ch, item_lookup, user_lookup, model_dir, channel_cache,
             pl.col("article_id").cast(pl.Int32),
             pl.col("rank").cast(pl.Int32),
         ])
-        out_df.write_parquet(parquet_path, compression="zstd")
+        out_df.write_parquet(reranked_path, compression="zstd")
         del out_df, uid_sorted, aid_sorted, new_ranks; gc.collect()
 
     # 清理断点文件
@@ -384,7 +386,7 @@ with ThreadPoolExecutor(max_workers=min(len(channels), 8)) as ex:
     futures = {
         ex.submit(_rerank_one_channel, ch, item_lookup, user_lookup,
                   MODEL_DIR, CHANNEL_CACHE, default_us, md_ns_int,
-                  main_groups, basic_colours, BATCH_SIZE): ch
+                  main_groups, basic_colours, BATCH_SIZE, args.force): ch
         for ch in channels
     }
     for f in as_completed(futures):

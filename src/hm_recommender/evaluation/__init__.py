@@ -1,4 +1,4 @@
-"""评估层: 指标"""
+"""评估层: 指标 + 统一评估框架"""
 from .metrics import (
     ground_truth_from_transactions,
     mapk,
@@ -8,3 +8,4 @@ from .metrics import (
     system_ceiling_analysis,
     baseline_popular_mapk,
 )
+from .harness import EvalHarness

@@ -77,7 +77,7 @@ class TrendingRecall(AbstractRecallChannel):
         for batch in history.select(["customer_id", "article_id"]).iter_slices(BATCH):
             joined = batch.join(art_attrs, on="article_id", how="inner")
             for row in joined.iter_rows(named=True):
-                cid = str(row["customer_id"])
+                cid = int(row["customer_id"])
                 ptype = str(row.get("product_type_name", "") or "")
                 igroup = str(row.get("index_group_name", "") or "")
 
@@ -110,7 +110,7 @@ class TrendingRecall(AbstractRecallChannel):
             self._user_igroups[uid] = frozenset(self._user_igroups[uid])
 
     def recall_one(self, user_id: str, k: int = 300) -> list[int]:
-        int_uid = self._uid_map.get(str(user_id))
+        int_uid = self._uid_map.get(int(user_id))
         if int_uid is None or self._cold_backfill:
             if int_uid is None:
                 return self._cold_list[:k]

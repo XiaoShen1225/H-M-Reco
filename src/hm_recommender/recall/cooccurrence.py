@@ -124,7 +124,7 @@ class CooccurrenceRecall(AbstractRecallChannel):
             v_arr = np.empty(len(batch), dtype=np.float32)
             n = 0
             for row in batch.iter_rows(named=True):
-                r = uid_map.get(str(row["customer_id"]))
+                r = uid_map.get(int(row["customer_id"]))
                 c = self._item_to_idx.get(int(row["article_id"]))
                 if r is not None and c is not None:
                     r_arr[n] = r
@@ -208,7 +208,7 @@ class CooccurrenceRecall(AbstractRecallChannel):
         if k is None:
             k = self._top_k
         result = self.recall_many([user_id], k=k)
-        return result.get(str(user_id), [])
+        return result.get(int(user_id), [])
 
     def recall_many(self, user_ids: list, k: int | None = None) -> dict[str, list[int]]:
         if k is None:

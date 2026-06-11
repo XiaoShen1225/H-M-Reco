@@ -34,52 +34,63 @@ class LGBMRanker:
         arr = df[cols].values if hasattr(df[cols], 'values') else np.array(df[cols])
         return arr.astype(np.float32, order="c")
 
-    def fit(self, train_df, valid_df):
-        """训练 LambdaRank 模型"""
+    def fit(self, train_df, valid_df=None):
+        """训练 LambdaRank 模型。valid_df 为 None 时不启用 early stopping。"""
         exclude = {"customer_id", "article_id", "label"} | DROPPED_FEATURES
         feat_cols = [c for c in train_df.columns if c not in exclude]
         self.feature_columns = feat_cols
 
         train_df = train_df.sort("customer_id")
-        valid_df = valid_df.sort("customer_id")
 
         X_train = self._to_numpy(train_df, feat_cols)
         y_train = self._to_numpy(train_df, ["label"]).ravel()
         train_groups = train_df.group_by("customer_id", maintain_order=True).len()["len"].to_list()
         del train_df
 
-        X_valid = self._to_numpy(valid_df, feat_cols)
-        y_valid = self._to_numpy(valid_df, ["label"]).ravel()
-        valid_groups = valid_df.group_by("customer_id", maintain_order=True).len()["len"].to_list()
-        del valid_df
-
         dtrain = lgb.Dataset(
             X_train, label=y_train, group=train_groups, feature_name=feat_cols)
-        dvalid = lgb.Dataset(
-            X_valid, label=y_valid, group=valid_groups, reference=dtrain)
+
+        if valid_df is not None:
+            valid_df = valid_df.sort("customer_id")
+            X_valid = self._to_numpy(valid_df, feat_cols)
+            y_valid = self._to_numpy(valid_df, ["label"]).ravel()
+            valid_groups = valid_df.group_by("customer_id", maintain_order=True).len()["len"].to_list()
+            del valid_df
+            dvalid = lgb.Dataset(
+                X_valid, label=y_valid, group=valid_groups, reference=dtrain)
+            valid_sets = [dtrain, dvalid]
+            valid_names = ["train", "valid"]
+            callbacks = [
+                lgb.early_stopping(LGB_EARLY_STOPPING),
+                lgb.log_evaluation(50),
+            ]
+        else:
+            valid_sets = [dtrain]
+            valid_names = ["train"]
+            callbacks = [lgb.log_evaluation(50)]
 
         self.model = lgb.train(
             self.params,
             dtrain,
             num_boost_round=LGB_NUM_ROUNDS,
-            valid_sets=[dtrain, dvalid],
-            valid_names=["train", "valid"],
-            callbacks=[
-                lgb.early_stopping(LGB_EARLY_STOPPING),
-                lgb.log_evaluation(50),
-            ],
+            valid_sets=valid_sets,
+            valid_names=valid_names,
+            callbacks=callbacks,
         )
 
         self._onnx_session = None
 
-        valid_scores = self.model.best_score["valid"]
-        # Debug: log all available metric keys
-        logger.info(f"LightGBM valid metric keys: {sorted(valid_scores.keys())}")
-
-        self._eval_result = {"best_iteration": self.model.best_iteration}
-        # Map keys to predictable names; handle both ndcg@k and ndcg@k(v2) etc.
-        for key, value in valid_scores.items():
-            self._eval_result[f"valid_{key}"] = value
+        if valid_df is not None:
+            valid_scores = self.model.best_score["valid"]
+            logger.info(f"LightGBM valid metric keys: {sorted(valid_scores.keys())}")
+            self._eval_result = {"best_iteration": self.model.best_iteration}
+            for key, value in valid_scores.items():
+                self._eval_result[f"valid_{key}"] = value
+        else:
+            self._eval_result = {
+                "best_iteration": self.model.best_iteration,
+                "valid_map@12": float(self.model.best_score["train"].get("map@12", 0)),
+            }
         return self._eval_result
 
     def predict_proba(self, X):

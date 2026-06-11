@@ -76,7 +76,7 @@ class ComplementRecall(AbstractRecallChannel):
                                        key=lambda x: item_freq[x], reverse=True)[:300]
 
     def recall_one(self, user_id: str, k: int = 300) -> list[int]:
-        int_uid = self._uid_map.get(str(user_id))
+        int_uid = self._uid_map.get(int(user_id))
         if int_uid is None:
             return self._fallback_items[:k]
 

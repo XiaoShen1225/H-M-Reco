@@ -1,6 +1,6 @@
 # H&M 推荐系统 — 架构与基线规范
 
-**Version**: 3.1 | **Last Updated**: 2026-06-09 | **Audience**: AI agent + 开发者
+**Version**: 3.3 | **Last Updated**: 2026-06-11 | **Audience**: AI agent + 开发者
 
 ---
 
@@ -275,8 +275,8 @@ TrainingSampleBuilder.build():
      - 负样本: candidates_u ∖ GT_u → label=0, 最多 max(100, |pos|×100)
      - 若正样本=0: 保底机制 → 随机从 GT_u 选一个未召回商品加入 (safeguard)
   3. 组内随机打乱 (shuffle=True, 防止 LambdaRank 数据序躺平)
-  4. _simple_holdout_split: 按验证期中后 20% 天的用户做 holdout
-  5. 分块 (chunk_users=15000) 构造特征 + 写临时 parquet
+  4. 分块 (chunk_users=15000) 构造特征 + 写临时 parquet
+  5. 全量验证期买家参与训练，无内部 holdout（LightGBM num_boost_round=1000 固定轮次）
 ```
 
 ### 5.2 LightGBM 参数
@@ -291,17 +291,13 @@ TrainingSampleBuilder.build():
 | `eval_at` | [12] | 按 MAP@12 早停 |
 | `num_threads` | 环境变量 `CPU_NUM_THREADS` 控制 |
 
-### 5.3 `_simple_holdout_split` 逻辑
+### 5.3 训练配置
 
-```
-1. 从 valid 交易获取全部日期，排序
-2. split_day = 前 80% 天数的最后一天
-3. holdout_users = valid 中 t_dat > split_day 的用户
-4. train_df = samples 中不在 holdout_users 中的行
-5. valid_df = samples 中在 holdout_users 中的行
-```
-
-若 holdout_users < 100，回退为随机 90/10 切分。
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| `num_boost_round` | 1000 | 最大训练轮次（上限），实际由 early_stopping=30 决定最佳轮次 |
+| 训练集 | 全部验证期买家 (~73K) | 历史数据为特征源，最后 7 天为标签源 |
+| 内部 holdout | 无 | 已移除，全量验证期买家参与训练 |
 
 ---
 
@@ -469,6 +465,7 @@ docs/
 
 | 日期 | 版本 | 变更 | 来源 |
 |------|------|------|------|
+| 2026-06-11 | 3.3 | Spec 审计：修复 CLAUDE.md MAP@12 0.225→0.0367、best_iteration 1000→706；§5.3 early_stopping 矛盾修正；CLAUDE.md 对齐 Mature 模板 | spec-harness-starter 审计 |
 | 2026-06-09 | 3.1 | user_id Utf8→Int32 全管线迁移：apply_reranker.py memmap 重排 + 下游 int32 适配 | 性能优化 |
 | 2026-06-10 | 3.2 | user_id 转换前置到数据加载层：build_user_id_mapping() + convert_customer_ids() 替代 convert_user_id.py，移除独立转换步骤 | 架构优化 |
 | 2026-06-09 | 3.0 | 三层规范体系重构：规则抽取到 docs/rules/，CLAUDE.md 改为 Mature 摘要模式 | spec-harness-starter |
