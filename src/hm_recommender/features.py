@@ -765,7 +765,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     dtype=pl.Int16,
                 )
             self._cust_profile_df = pl.DataFrame(cp_data)
-        else:
+        elif self._cust_profile_df is None:
             self._cust_profile_df = None
 
         # ── 复购数据 DF 已在 _precompute 中直接构建（跳过 dict 步骤）──
@@ -1175,9 +1175,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             user_lookup = user_lookup.with_columns(pl.lit(1).cast(pl.Int32).alias("unique_items"))
 
         # top_types / top_affinities: 从 user_cat_flat_df 取 product_type_name
-        if self._user_cat_flat_df is not None and self._user_cat_flat_df.height > 0:
-            type_hist = self._user_cat_flat_df.filter(pl.col("cat_col") == "product_type_name")
-            if type_hist.height > 0:
+        if self._user_cat_flat_df is not None or self._user_cat_flat_dir is not None:
+            if self._user_cat_flat_dir is not None:
+                cat_path = os.path.join(self._user_cat_flat_dir, "product_type_name.parquet")
+                type_hist = pl.read_parquet(cat_path)
+            else:
+                type_hist = self._user_cat_flat_df.filter(pl.col("cat_col") == "product_type_name").collect()
+            if len(type_hist) > 0:
                 user_total = type_hist.group_by("customer_id").agg(
                     pl.col("cnt").sum().alias("_total"))
                 type_pref = (
@@ -1589,37 +1593,68 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         pairs = pairs_lazy.collect()
 
         # ── 用户-品类交互特征 (hash join 加速: 展平表替代 list.contains + explode) ──
-        if self._user_cat_flat_df is not None and self._cat_cols:
+        _has_cat_flat = (self._user_cat_flat_df is not None or
+                         self._user_cat_flat_dir is not None or
+                         getattr(self, '_user_cat_flat_all', None) is not None)
+        if _has_cat_flat and self._cat_cols:
             # 快速路径: 用展平的 (customer_id, cat_col, cat_value, cnt) 做 hash join
             if self._article_attr_df is not None:
                 art_cat_subset = self._article_attr_df.select(
                     ["article_id"] + [c for c in self._cat_cols if c in self._article_attr_df.columns]
                 )
                 pairs = pairs.join(art_cat_subset, on="article_id", how="left")
+
+            # 一次性加载所有品类数据，优先用预加载的内存 DF (零 I/O)
+            _cat_flat_all = getattr(self, '_user_cat_flat_all', None)
+            if _cat_flat_all is not None:
+                all_cat = _cat_flat_all.filter(
+                    pl.col("customer_id").is_in(batch_user_ids))
+            elif self._user_cat_flat_dir is not None:
+                cat_parts = [
+                    pl.scan_parquet(os.path.join(self._user_cat_flat_dir, f"{cat}.parquet"))
+                    .filter(pl.col("customer_id").is_in(batch_user_ids))
+                    for cat in self._cat_cols
+                ]
+                all_cat = pl.concat(cat_parts).collect()
+            else:
+                all_cat = self._user_cat_flat_df.collect()
+
+            # 单次 lazy 链: 8 品类 join+with_columns+drop 全入 lazy plan，只 collect 一次
+            pairs_lazy = pairs.lazy()
             for cat in self._cat_cols:
                 if cat not in pairs.columns:
-                    pairs = pairs.with_columns([
+                    pairs_lazy = pairs_lazy.with_columns([
                         pl.lit(0).cast(pl.Int32).alias(f"user_bought_{cat}"),
                         pl.lit(0).cast(pl.Int32).alias(f"user_{cat}_count"),
                         pl.lit(0.0).cast(pl.Float32).alias(f"user_{cat}_share"),
                     ])
                     continue
-                cat_flat = self._user_cat_flat_df.filter(pl.col("cat_col") == cat)
-                pairs = pairs.with_columns(pl.col(cat).cast(pl.Utf8).alias("__cv"))
-                pairs = pairs.join(
-                    cat_flat.select(["customer_id", pl.col("cat_value").alias("__cv"), "cnt"]),
-                    on=["customer_id", "__cv"], how="left"
-                )
-                pairs = pairs.with_columns([
-                    pl.col("cnt").is_not_null().cast(pl.Int32).alias(f"user_bought_{cat}"),
-                    pl.col("cnt").fill_null(0).cast(pl.Int32).alias(f"user_{cat}_count"),
-                    (pl.col("cnt").fill_null(0).cast(pl.Float32)
-                     / pl.col("user_item_count").fill_null(1)).alias(f"user_{cat}_share"),
+
+                cat_subset = all_cat.filter(pl.col("cat_col") == cat).select([
+                    "customer_id",
+                    pl.col("cat_value").alias("__cv"),
+                    "cnt",
                 ])
-                pairs = pairs.drop(["__cv", "cnt"])
-            # 清理临时列
+                pairs_lazy = (
+                    pairs_lazy
+                    .with_columns(pl.col(cat).cast(pl.Utf8).alias("__cv"))
+                    .join(cat_subset.lazy(), on=["customer_id", "__cv"], how="left")
+                    .with_columns([
+                        pl.col("cnt").is_not_null().cast(pl.Int32).alias(f"user_bought_{cat}"),
+                        pl.col("cnt").fill_null(0).cast(pl.Int32).alias(f"user_{cat}_count"),
+                        (pl.col("cnt").fill_null(0).cast(pl.Float32)
+                         / pl.col("user_item_count").fill_null(1)).alias(f"user_{cat}_share"),
+                    ])
+                    .drop(["__cv", "cnt"])
+                )
+
+            # 单次物化：所有 8 品类 join+特征一次性完成（消除逐品类 intermediate DF 拷贝）
+            pairs = pairs_lazy.collect()
+
+            # 清理文章品类列（特征已提取完毕）
             drop_cols = [c for c in self._cat_cols if c in pairs.columns]
-            pairs = pairs.drop([c for c in drop_cols if c in pairs.columns])
+            if drop_cols:
+                pairs = pairs.drop(drop_cols)
         else:
             # 慢速回退: list.contains + explode (兼容无 user_cat_flat 的旧 FeatureStore)
             user_cat_batch = self._get_user_table("user_cat", batch_user_ids)
@@ -1709,33 +1744,37 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 + [pl.lit(0.0).cast(pl.Float32).alias("recall_channel_rank_norm")]
             )
 
-        # ── 视觉相似度特征 ──
+        # ── 视觉相似度特征 (Polars group_by 替代 to_list+defaultdict) ──
         if self._visual_sim is not None and self._user_index is not None:
             n_rows = pairs.height
             vis_max = np.zeros(n_rows, dtype="float32")
             vis_top3 = np.zeros(n_rows, dtype="float32")
             vis_latest = np.zeros(n_rows, dtype="float32")
 
-            uid_col = pairs["customer_id"].to_list()
-            aid_col = pairs["article_id"].to_list()
-            from collections import defaultdict
-            uid_rows = defaultdict(list)
-            for i, (uid, aid) in enumerate(zip(uid_col, aid_col)):
-                uid_rows[uid].append((i, aid))
-            del uid_col, aid_col
-
-            for uid, rows in uid_rows.items():
-                purchased = self._user_index.get_items(uid)
-                if len(purchased) == 0:
-                    continue
-                cand_aids = [aid for _, aid in rows]
-                max_sim, top3_mean, latest_sim = self._visual_sim.user_sim_scores(
-                    purchased, cand_aids)
-                for j, (row_idx, _) in enumerate(rows):
-                    vis_max[row_idx] = max_sim[j]
-                    vis_top3[row_idx] = top3_mean[j]
-                    vis_latest[row_idx] = latest_sim[j]
-            del uid_rows
+            try:
+                ug = pairs.with_row_index("_vr").group_by("customer_id").agg([
+                    pl.col("_vr"), pl.col("article_id"),
+                ])
+                for row in ug.iter_rows(named=True):
+                    uid = row["customer_id"]
+                    row_indices = row["_vr"]       # list[int]
+                    cand_aids = row["article_id"]  # list[int]
+                    purchased = self._user_index.get_items(uid)
+                    if len(purchased) == 0:
+                        continue
+                    max_sim, top3_mean, latest_sim = self._visual_sim.user_sim_scores(
+                        purchased, cand_aids)
+                    for j, idx in enumerate(row_indices):
+                        vis_max[idx] = max_sim[j]
+                        vis_top3[idx] = top3_mean[j]
+                        vis_latest[idx] = latest_sim[j]
+                del ug
+            except MemoryError:
+                import sys
+                print("  [WARN] 视觉特征内存不足，回退为零特征", file=sys.stderr, flush=True)
+                vis_max.fill(0)
+                vis_top3.fill(0)
+                vis_latest.fill(0)
 
             pairs = pairs.with_columns([
                 pl.Series("vis_sim_max", vis_max),
@@ -1916,6 +1955,12 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         t1 = _time.time()
         self._item_stats = pl.read_parquet(item_path) if os.path.exists(item_path) else None
         self._user_stats = pl.read_parquet(user_path) if os.path.exists(user_path) else None
+        # 去重防御: Polars 1.41.2 collect(streaming=True) 非确定性 bug 可能导致重复行
+        if self._user_stats is not None:
+            n_before = len(self._user_stats)
+            self._user_stats = self._user_stats.unique(subset=["customer_id"])
+            if len(self._user_stats) < n_before:
+                logger.warning(f"    user_stats 去重: {n_before:,} → {len(self._user_stats):,} ({n_before - len(self._user_stats):,} dups removed)")
         logger.info(f"    item/user stats: {_time.time()-t1:.1f}s")
 
         if os.path.exists(fav_path):
@@ -1969,6 +2014,11 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         user_feat_path = os.path.join(store_dir, "user_feat.parquet")
         if os.path.exists(user_feat_path):
             self._user_feat_df = pl.read_parquet(user_feat_path)
+            # 去重防御: Polars 1.41.2 streaming 非确定性 bug
+            n_before = len(self._user_feat_df)
+            self._user_feat_df = self._user_feat_df.unique(subset=["customer_id"])
+            if len(self._user_feat_df) < n_before:
+                logger.warning(f"    user_feat 去重: {n_before:,} → {len(self._user_feat_df):,} ({n_before - len(self._user_feat_df):,} dups removed)")
         else:
             self._user_feat_df = None
 
@@ -1980,13 +2030,26 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             self._article_feat_df = None
 
         # 加载季节 + 交互 DataFrames
+        # user_cat: 仅在无快速路径时加载 (含嵌套 list 列，1.24 GB)
         user_cat_path = os.path.join(store_dir, "user_cat.parquet")
-        self._user_cat_df = pl.read_parquet(user_cat_path) if os.path.exists(user_cat_path) else None
-        # 展平后的品类表 (hash join 加速), 不存在时回退到旧 list.contains 路径
-        user_cat_flat_path = os.path.join(store_dir, "user_cat_flat.parquet")
-        self._user_cat_flat_df = (
-            pl.read_parquet(user_cat_flat_path) if os.path.exists(user_cat_flat_path) else None
+        has_fast_path = os.path.isdir(os.path.join(store_dir, "user_cat_flat_parts")) or \
+                        os.path.exists(os.path.join(store_dir, "user_cat_flat.parquet"))
+        self._user_cat_df = (
+            None if has_fast_path else
+            (pl.read_parquet(user_cat_path) if os.path.exists(user_cat_path) else None)
         )
+        # 展平后的品类表 (hash join 加速), 不存在时回退到旧 list.contains 路径
+        # 按类别分区的展平品类表（按需加载，避免 63.5M 行全量占用 2.78 GB）
+        user_cat_flat_parts = os.path.join(store_dir, "user_cat_flat_parts")
+        if os.path.isdir(user_cat_flat_parts):
+            self._user_cat_flat_dir = user_cat_flat_parts
+            self._user_cat_flat_df = None  # 由 _get_cat_flat 按需加载
+        else:
+            self._user_cat_flat_dir = None
+            user_cat_flat_path = os.path.join(store_dir, "user_cat_flat.parquet")
+            self._user_cat_flat_df = (
+                pl.scan_parquet(user_cat_flat_path) if os.path.exists(user_cat_flat_path) else None
+            )
         iseason_path = os.path.join(store_dir, "item_season.parquet")
         useason_path = os.path.join(store_dir, "user_season.parquet")
         useason_div_path = os.path.join(store_dir, "user_season_div.parquet")
@@ -2005,9 +2068,14 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                         zip(at_df["article_id"].to_list(), at_df[col].to_list())
                     )
 
+        # 优先加载新格式 (cust_profile.parquet, 由 _write_large_tables 产出),
+        # 不存在时回退到旧格式 (cust_profile_lookups.parquet)
+        cp_path = os.path.join(store_dir, "cust_profile.parquet")
         cp_lookups_path = os.path.join(store_dir, "cust_profile_lookups.parquet")
         self._cust_profile_lookups = {}
-        if os.path.exists(cp_lookups_path):
+        if os.path.exists(cp_path):
+            self._cust_profile_df = pl.read_parquet(cp_path)
+        elif os.path.exists(cp_lookups_path):
             # 直接构建 _cust_profile_df，跳过 137 万条目 dict (R102/R105)
             cp_raw = pl.read_parquet(cp_lookups_path)
             cp_data = {"customer_id": cp_raw["customer_id"].cast(pl.Int32)}

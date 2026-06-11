@@ -10,26 +10,41 @@
     python scripts/predict.py -n 5000            # 评估 5000 用户
     python scripts/predict.py --full             # 全量 137 万用户
 """
-import sys, os, time, argparse, pathlib
+import sys, os
+print("[1/8] stdlib ok", flush=True)
 
+import time, argparse, pathlib
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
+print("[2/8] path ok", flush=True)
 
 import numpy as np
+print("[3/8] numpy ok", flush=True)
+
 import polars as pl
+print("[4/8] polars ok", flush=True)
+
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, RANDOM_SEED, TOP_K, ensure_output_dir,
     VISUAL_BACKBONE,
 )
+print("[5/8] config ok", flush=True)
+
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.recall import UserIndex
+print("[6/8] data ok", flush=True)
+
+from hm_recommender.recall.user_index import UserIndex
 from hm_recommender.features import FeatureBuilder
+print("[7/8] features ok", flush=True)
+
 from hm_recommender.models import LGBMRanker
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
+print("[8/8] all imports ok", flush=True)
 
 
 def main():
+    print("=== predict.py START ===", flush=True)
     p = argparse.ArgumentParser(description="预测")
     p.add_argument("--eval-users", "-n", type=int, default=None, help="评估用户数")
     p.add_argument("--full", action="store_true", help="全量提交模式")
@@ -68,12 +83,12 @@ def main():
     from hm_recommender.data.loader import convert_customer_ids
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
-
     from datetime import timedelta
     max_date = transactions["t_dat"].max()
     valid_start = max_date - timedelta(days=7)
     history = transactions.filter(pl.col("t_dat") < valid_start)
     valid = transactions.filter(pl.col("t_dat") >= valid_start)
+    del transactions  # 释放原始 31M 行表 (~2.5 GB)
 
     cc = CustomerCleaner().fit(customers)
     ac = ArticleCleaner().fit(articles)
@@ -81,48 +96,75 @@ def main():
     c_clean = cc.transform(customers)
     a_clean = ac.transform(articles)
     h_clean = tc.transform(history, filter_price=False)
+    del history  # 释放未清洗的历史表
 
     print("加载 Feature Store ...")
     feat_builder = FeatureBuilder.from_cache(feat_store_dir, a_clean, c_clean, h_clean)
-    # 注入视觉相似度服务（与训练时保持一致）
+
+    # ── 预加载常用 Feature Store 表到内存 (消除每 chunk parquet 扫描) ──
+    _t_fs = time.time()
+    # 已在内存但 _get_user_table 优先走 _fs_paths → parquet 的表：清除路径走内存过滤
+    for _name in ["user_feat", "user_price", "fav", "cust_profile", "user_season", "user_season_div"]:
+        feat_builder._fs_paths.pop(_name, None)
+    # user_item_dates 未在 load_precomputed 中加载，需显式加载 (123 MB)
+    _uidt_path = os.path.join(feat_store_dir, "user_item_dates.parquet")
+    if os.path.exists(_uidt_path) and feat_builder._user_item_dates_df is None:
+        feat_builder._user_item_dates_df = pl.read_parquet(_uidt_path)
+        feat_builder._fs_paths.pop("user_item_dates", None)
+    # user_cat_flat 预加载到内存 (145 MB, 消除每 chunk 8 个品类 parquet 扫描)
+    if feat_builder._user_cat_flat_dir is not None:
+        _cat_dfs = []
+        for _cat in feat_builder._cat_cols:
+            _cat_path = os.path.join(feat_builder._user_cat_flat_dir, f"{_cat}.parquet")
+            if os.path.exists(_cat_path):
+                _cat_dfs.append(pl.read_parquet(_cat_path).with_columns(pl.lit(_cat).alias("cat_col")))
+        if _cat_dfs:
+            feat_builder._user_cat_flat_all = pl.concat(_cat_dfs)
+        feat_builder._user_cat_flat_dir = None  # 禁用 parquet 扫描路径
+    else:
+        feat_builder._user_cat_flat_all = None
+    print(f"  Feature Store 表预加载完成 ({time.time()-_t_fs:.1f}s)", flush=True)
+
+    # 先建 UserIndex (从 h_clean 复制数据)，再提取冷启动兜底 trending
+    user_idx = UserIndex(h_clean)
+    global_trending = (
+        h_clean["article_id"].value_counts().head(12)["article_id"].to_list()
+    )
+    # 立即释放清洗中间表 (~800 MB)，降低后续 visual 加载的峰值内存
+    del h_clean, a_clean, c_clean
+
     from hm_recommender.recall.visual_sim import get_visual_service
     visual_svc = get_visual_service(
         cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
-    user_idx = UserIndex(h_clean)
     feat_builder._visual_sim = visual_svc
     feat_builder._user_index = user_idx
     feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
     feat_builder.feature_names_ = feat_builder._build_feature_names()
 
-    print("加载预计算融合缓存 ...")
+    print("加载预计算融合缓存 ...", flush=True)
     # 直接用 fusion.py 产出的 recall_cands.parquet + recall_meta.parquet
     # 避免从 8 个通道 parquet 重新实时融合，节省内存和时间
     cands_path = os.path.join(rec_cache_dir, "recall_cands.parquet")
     meta_path = os.path.join(rec_cache_dir, "recall_meta.parquet")
 
     class PrecomputedFusion:
-        def __init__(self, cands_path, meta_path):
+        def __init__(self, cands_path, meta_path, item_pop=None):
             self._cands_lazy = pl.scan_parquet(cands_path)
-            self._meta_lazy = pl.scan_parquet(meta_path)
-            # 热门兜底: 从 candidates 中取出现最多的 article
-            top_df = (
-                self._cands_lazy
-                .select(pl.col("article_ids").list.explode().alias("aid"))
-                .group_by("aid").len().sort("len", descending=True).head(12)
-                .collect()
-            )
-            self._item_pop = top_df["aid"].to_list()
+            meta_exists = pathlib.Path(meta_path).exists()
+            self._meta_lazy = pl.scan_parquet(meta_path) if meta_exists else None
+            self._item_pop = item_pop or []
+            print("    融合缓存就绪 (惰性扫描, 零内存驻留)", flush=True)
 
         def recall_channels_separately(self, user_ids, parallel=False):
-            return {}  # 使用预计算融合，不需要逐通道召回
+            return {}
 
         def fuse_channel_results(self, channel_results, user_ids):
             chunk_set = set(int(u) for u in user_ids)
-            df = self._cands_lazy.filter(
+            filtered = self._cands_lazy.filter(
                 pl.col("customer_id").is_in(chunk_set)
             ).collect()
             result = {}
-            for row in df.iter_rows(named=True):
+            for row in filtered.iter_rows(named=True):
                 uid = int(row["customer_id"])
                 result[uid] = [int(a) for a in row["article_ids"]]
             for uid in user_ids:
@@ -132,12 +174,14 @@ def main():
             return result
 
         def get_all_recall_meta(self, user_ids):
+            if self._meta_lazy is None:
+                return {}
             chunk_set = set(int(u) for u in user_ids)
-            df = self._meta_lazy.filter(
+            filtered = self._meta_lazy.filter(
                 pl.col("customer_id").is_in(chunk_set)
             ).collect()
             result = {}
-            for row in df.iter_rows(named=True):
+            for row in filtered.iter_rows(named=True):
                 uid = int(row["customer_id"])
                 aid = int(row["article_id"])
                 result.setdefault(uid, {})[aid] = {
@@ -145,20 +189,23 @@ def main():
                 }
             return result
 
-    fusion = PrecomputedFusion(cands_path, meta_path)
+    fusion = PrecomputedFusion(cands_path, meta_path, item_pop=global_trending)
 
-    print("加载模型 ...")
+    print("加载模型 ...", flush=True)
     ranker = LGBMRanker()
     ranker.load(MODEL_PATH)
 
-    # ONNX 加速
+    # ONNX 加速 — 采样模式启用，全量模式禁用（ONNX 内存池 ~500MB，近 OOM 时易 segfault）
     onnx_path = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.onnx")
-    try:
-        ranker.export_onnx(onnx_path)
-        ranker.load_onnx(onnx_path)
-        print("  ONNX 推理加速已启用")
-    except (ImportError, ModuleNotFoundError):
-        pass
+    if not args.full:
+        try:
+            ranker.export_onnx(onnx_path)
+            ranker.load_onnx(onnx_path)
+            print("  ONNX 推理加速已启用")
+        except (ImportError, ModuleNotFoundError):
+            pass
+    else:
+        print("  全量模式跳过 ONNX (节省内存)", flush=True)
 
     if args.eval_users or not args.full:
         eval_n = args.eval_users or 10000
@@ -173,7 +220,7 @@ def main():
 
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
-        submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
+        submissions_list = _cold_start_fill(submissions_list, customers, global_trending, fusion,
                                             top_k=TOP_K, target_users=set(eval_ids))
 
         # GT 用 Int32 key 匹配
@@ -201,8 +248,15 @@ def main():
         print(f"总耗时: {time.time()-t0:.0f}s")
     else:
         # 全量提交: 使用 customers 表确保覆盖所有用户（含无购买记录的冷启动用户）
-        all_users = sorted(customers["customer_id"].unique().to_list())
-        print(f"全量用户: {len(all_users):,}")
+        print("  获取全量用户列表...", flush=True)
+        # numpy 数组避免 1.37M Python int 对象的内存碎片
+        all_users_arr = customers["customer_id"].unique().to_numpy()
+        print(f"  → {len(all_users_arr):,} 用户, shuffle...", flush=True)
+        rng = np.random.RandomState(RANDOM_SEED)
+        rng.shuffle(all_users_arr)
+        all_users = sorted(all_users_arr.tolist())
+        del all_users_arr
+        print(f"全量用户: {len(all_users):,}", flush=True)
 
         # ── 恢复模式: 跳过已完成用户 ──
         prev_submissions = []
@@ -219,10 +273,19 @@ def main():
             prev_submissions = prev_df.to_dicts()
             print(f"恢复模式: 跳过 {len(completed):,} 已完成用户, 剩余 {len(all_users):,}")
 
+        # 强制回收 Polars mimalloc 内存池 + Windows 工作集
+        import gc as _gc, ctypes as _ct
+        _gc.collect()
+        try:
+            _ct.windll.psapi.EmptyWorkingSet(_ct.windll.kernel32.GetCurrentProcess())
+        except Exception:
+            pass
+        print("  进入 predict loop...", flush=True)
         submissions_list, total_pairs = _predict_loop(
             fusion, feat_builder, ranker, all_users, top_k=TOP_K)
+        print(f"  predict loop 完成, {len(submissions_list):,} 用户", flush=True)
         # 冷启动填充 target_users 用 int32 (仅对剩余用户)
-        submissions_list = _cold_start_fill(submissions_list, customers, history, fusion,
+        submissions_list = _cold_start_fill(submissions_list, customers, global_trending, fusion,
                                             top_k=TOP_K, target_users=set(all_users))
         # 合并恢复的旧结果
         submissions_list = prev_submissions + submissions_list

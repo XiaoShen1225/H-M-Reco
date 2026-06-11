@@ -12,9 +12,8 @@ from .config import (
     TRAIN_CHUNK_USERS,
 )
 from .data import load_data, split_train_valid, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from .recall import (
-    MultiRecallFusion, UserIndex,
-)
+from .recall.user_index import UserIndex
+from .recall.fusion import MultiRecallFusion
 from .features import FeatureBuilder
 from .recall.visual_sim import get_visual_service
 from .models import TrainingSampleBuilder, LGBMRanker
@@ -132,10 +131,10 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
     import os, tempfile, shutil
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    MAX_PAIRS_PER_CHUNK = 2_000_000
+    MAX_PAIRS_PER_CHUNK = 1_350_000  # Win/Polars 1.41.2: 1.5M 对以上可能 segfault
     MIN_CHUNK_USERS = 500
     MAX_CHUNK_USERS = 30000
-    EST_PAIRS_PER_USER = 350  # RECALL_CANDIDATE_LIMIT=300，留余量
+    EST_PAIRS_PER_USER = 300  # RECALL_CANDIDATE_LIMIT=300
 
     try:
         import psutil
@@ -244,13 +243,9 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
             .sort(["customer_id", "rank"])
             .group_by("customer_id")
             .agg([
-                pl.col("article_id").implode().alias("article_ids"),
+                pl.col("article_id").cast(pl.Utf8).str.pad_start(10, "0")
+                .implode().list.join(" ").alias("prediction"),
             ])
-            .with_columns(
-                pl.col("article_ids").list.eval(
-                    pl.element().cast(pl.Utf8).str.pad_start(10, "0")
-                ).list.join(" ").alias("prediction")
-            )
         )
 
         part_path = os.path.join(sub_tmpdir, f"sub_{n_chunks:05d}.parquet")
@@ -319,7 +314,10 @@ def _cold_start_fill(submissions: list[dict], customers, history, fusion, top_k:
 
     global_trending = fusion._item_pop[:top_k] if fusion._item_pop else []
     if not global_trending:
-        global_trending = history["article_id"].value_counts().head(top_k)["article_id"].to_list()
+        if isinstance(history, list):
+            global_trending = history[:top_k]
+        else:
+            global_trending = history["article_id"].value_counts().head(top_k)["article_id"].to_list()
     fallback_pred = " ".join(f"{int(a):010d}" for a in global_trending[:top_k])
     for uid in missing_ids:
         submissions.append({"customer_id": uid, "prediction": fallback_pred})
