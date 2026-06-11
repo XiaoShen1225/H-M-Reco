@@ -244,7 +244,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
             .group_by("customer_id")
             .agg([
                 pl.col("article_id").cast(pl.Utf8).str.pad_start(10, "0")
-                .implode().list.join(" ").alias("prediction"),
+                .str.join(" ").alias("prediction"),
             ])
         )
 

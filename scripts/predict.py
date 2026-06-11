@@ -295,6 +295,9 @@ def main():
             for s in submissions_list
         ]
         sub_df = pl.DataFrame(sub_list_str)
+        # checkpoint: 先写 parquet（容错），再写 CSV（Kaggle 格式）
+        ckpt_path = f"{OUTPUT_DIR}/Submission.parquet"
+        sub_df.write_parquet(ckpt_path)
         path = f"{OUTPUT_DIR}/Submission.csv"
         sub_df.write_csv(path)
         print(f"Submission: {path} ({len(sub_df):,} 用户)")
