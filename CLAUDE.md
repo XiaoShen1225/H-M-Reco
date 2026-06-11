@@ -75,10 +75,10 @@
 > **R101 — 峰值内存 ≤ 12GB**：系统 16GB，`chunk_users=15000`。30000 OOM，5000 偏慢。
 > → 详见 `docs/rules/performance.md`
 
-> **R102-R111 — 8 条禁止模式 + 2 条推荐模式**：大列 to_list()、int32 user_id 统一、memmap+argsort 大数组排序、全量 join 后分批、dict 存 137 万用户、list-of-tuples 构建 DF、累积 chunk 结果、字符串列 to_list() 传 Polars。
+> **R102-R114 — 10 条禁止模式 + 3 条推荐模式**：大列 to_list()、int32 user_id 统一、memmap+argsort 大数组排序、全量 join 后分批、dict 存 137 万用户、list-of-tuples 构建 DF、累积 chunk 结果、字符串列 to_list() 传 Polars、Feature Store 文件名一致性、list 列 iter_rows 禁转 dict、list.eval 禁 cast。
 > → 详见 `docs/rules/performance.md`
 
-> **R109 — 热路径禁止 streaming=True**：Polars 1.41.2 哈希 join 非确定性。`features.py` 热路径已修复。`_precompute()` 不受影响。
+> **R109 — 全局禁止 streaming=True**：Polars 1.41.2 `collect(streaming=True)` 产生非确定性且可能错误的聚合结果（实测：customer_id 被重复 154,387 次，导致 4600 万行 join 爆炸 → segfault）。零例外，含 `_precompute()`。
 > → 详见 `docs/rules/performance.md`
 
 ### 编码模式

@@ -53,11 +53,18 @@
 
 ## P0 — 确定性约束
 
-> **R109** — 热路径禁止 streaming=True
-> **规则**：Polars 1.41.2 `collect(streaming=True)` 的哈希 join 每次返回不同行值。热路径（`build_pair_features` 及所有预测相关代码）MUST 使用 `collect()`。
-> **原因**：非确定性导致特征值每次不同 → 模型预测不一致 → 指标不可复现。
-> **例外**：`_precompute()` 中的 streaming 不受影响（单次执行后写入 parquet，后续只读）。
-> **检测**：`grep -rn "streaming=True" src/hm_recommender/features.py` 仅可在 `_precompute` 方法中。
+> **R109** — 全局禁止 streaming=True
+> **规则**：Polars 1.41.2 `collect(streaming=True)` 的哈希 join/group_by 产生非确定性且**可能错误**的结果（重复行、聚合值偏差）。`src/hm_recommender/` 下所有代码 MUST 使用 `collect()`。
+> **原因**：非确定性不只是"每次结果不同"——单次执行也可能产生**逻辑错误**（如 group_by 输出重复 key）。`_precompute()` 若产生重复行，写入 parquet 后会永久污染 Feature Store，导致 downstream join 爆炸（实测：customer_id=0 被重复 154,387 次 → build_pair_features 4600 万行 → segfault）。
+> **检测**：`grep -rn "streaming=True" src/hm_recommender/` 必须返回空（零例外）。
+> **防御**：`prepare_features.py` 完成后 MUST 验证 Feature Store 输出无重复 customer_id（见下 R109a）。
+
+> **R109a** — Feature Store 输出完整性验证
+> **规则**：`prepare_features.py` 完成后 MUST 验证：
+> 1. `user_stats.parquet` / `user_feat.parquet` 中 `customer_id` 无重复：`df["customer_id"].is_duplicated().sum() == 0`
+> 2. 行数 ≤ customers 表行数（不允许超出）
+> 3. `load_precomputed()` MUST 对 `user_stats` / `user_feat` 执行 `.unique(subset=["customer_id"])` 作为最后防线
+> **原因**：streaming 或其他 Polars bug 可能产生重复 key，污染 Feature Store 后 downstream join 爆炸。R109 的防御实现。
 
 ## P1 — 推荐模式（违反不导致 OOM 但应避免）
 
@@ -73,3 +80,21 @@
 > **规则**：全管线 user_id 统一使用 Int32（0-based sequential code）。转换入口：数据加载时通过 `build_user_id_mapping()` + `convert_customer_ids()` 一次性完成。所有下游代码 MUST 以 int 操作 user_id。
 > **原因**：Utf8 user_id 在 137M 行 parquet 中占额外 40+ bytes/行，字符串 join/sort 消耗 3-5× 内存。Int32 固定 4 bytes/行，且 numpy 原生支持。
 > **检测**：`grep -rn "pl.Utf8.*customer_id\|str(uid)" src/hm_recommender/` 审查是否有残留字符串转换。
+
+> **R112** — Feature Store 读写文件名一致性
+> **规则**：`_write_large_tables()` 写入的 parquet 文件名 MUST 与 `load_precomputed()` 读取的文件名完全一致。新增表或改名时 MUST 同步修改读写两端。
+> **原因**：`cust_profile.parquet`（写入端）vs `cust_profile_lookups.parquet`（读取端）不一致 → `_cust_profile_df=None` → `user_Active` 等 6 列缺失 → 特征静默丢失 → predict 崩溃。
+> **正确**：使用常量定义文件名，两端引用同一常量。或至少在一个方法内同时定义读写路径。
+> **检测**：`grep -n "\.parquet" features.py | grep -E "write|cust_profile|lookups"` 人工校验成对出现。
+
+> **R113** — 禁止 list 列 iter_rows 转为全量 Python dict（R105 强化特例）
+> **规则**：禁止对含 `list[Int32]` 等嵌套类型的 parquet 做 `iter_rows(named=True)` 后存入全量 Python dict。
+> **原因**：1.37M 用户 × 300 候选 = 4 亿 Python int 对象 ≈ 11GB。加载耗时 71s + 内存爆炸。每个 Python int 28 bytes，而 Polars Int32 仅 4 bytes。
+> **正确**：保持惰性扫描 `pl.scan_parquet().filter().collect()` 按 chunk 查询。如需索引，用 Polars `group_by` 或 `partition_by`。
+> **检测**：`grep -rn "iter_rows.*named.*True" src/` 审查是否将结果存入全量 dict/set（跨 chunk 累积）。
+
+> **R114** — Polars list.eval 禁止 cast 类型转换
+> **规则**：`list.eval(pl.element().cast(...))` 在 Polars 1.41.2 不支持，抛出 `InvalidOperationError`。MUST 在 `implode()` 之前完成列级类型转换和格式化。
+> **原因**：`list.eval` 内 `cast(Int32, Utf8)` 失败，即使通过 Int64 中转也不行。
+> **正确**：`.cast(pl.Utf8).str.pad_start(10, "0").implode().list.join(" ")` 替代 `implode().list.eval(cast(...).pad_start(...)).list.join(" ")`。
+> **检测**：`grep -rn "list\.eval.*cast" src/` 必须返回空。
