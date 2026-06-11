@@ -10,7 +10,7 @@
 
 ## 项目一句话
 
-H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最佳 ~0.0367）。
+H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最佳 ~0.0380）。
 
 ## 命令
 
@@ -21,11 +21,11 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/fusion.py` | 融合召回缓存构建 |
 | `python scripts/prepare_features.py` | 重建 Feature Store |
 | `python scripts/train.py` | 训练 LightGBM 排序模型 |
-| `python scripts/predict.py -n 5000` | 评估模式预测 |
+| `python scripts/predict.py` | 全量 75K 评估 MAP@12 |
+| `python scripts/predict.py -n 5000 -r 5` | 5K×5 轮采样评估 |
 | `python scripts/predict.py --full` | Kaggle Submission |
 | `python scripts/eval_channels.py` | 逐通道 Recall@100/300 |
-| `python scripts/validate.py -n 5000 -r 10` | MAP@12 采样验证 |
-| `python scripts/validate.py --full` | 全体验证期买家 MAP@12 |
+| `python scripts/eval_channels.py --fusion-only` | 仅融合 Recall@300 |
 
 ## 规范路由（★）
 
@@ -48,7 +48,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 | 全部客户 | ~1,371,980 | customers 表所有用户 |
 | 验证期买家 | ~75,481 | 数据最后 7 天有购买的用户 |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
-| MAP@12 当前最佳 | ~0.0367 | v8 权重 + 共现时间加权 + 组内打乱, best_iteration=706 |
+| MAP@12 当前最佳 | ~0.0380 | v6 参数 (nl=127, md=100, NEG=30), best_iteration ~700+ |
 | Recall@300 | ~28% | 8 通道融合在全体验证期买家上的召回 |
 
 **关键边界**：MAP@12 只在验证期买家上计算。非验证期买家**无法评估 MAP**。

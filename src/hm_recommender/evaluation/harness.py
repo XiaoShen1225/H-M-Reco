@@ -32,6 +32,7 @@ class EvalHarness:
         self.valid_days = valid_days
         cache_dirs = get_cache_dirs(full=full)
         self.channel_cache_dir = cache_dirs["channel_cache_dir"]
+        self.recall_cache_dir = cache_dirs["recall_cache_dir"]
         self.feat_store_dir = cache_dirs.get("feat_store_dir")
 
         # 一次性加载数据
@@ -88,16 +89,26 @@ class EvalHarness:
         return results
 
     def evaluate_fusion(self, budgets=None, weights=None, channels=None, k_values=(100, 300)):
-        """评估融合召回。budgets/weights 默认从 ChannelRegistry 读取。"""
-        if budgets is None:
-            budgets = self.registry.get_budgets()
-        if weights is None:
-            weights = self.registry.get_weights()
+        """评估融合召回。优先读 recall_cands.parquet 缓存，无缓存时实时融合。"""
+        cands_cache = os.path.join(self.recall_cache_dir, "recall_cands.parquet")
+        if os.path.exists(cands_cache):
+            # 读取预计算缓存
+            df = pl.read_parquet(cands_cache).filter(
+                pl.col("customer_id").is_in(self.gt_users))
+            fused = {}
+            for row in df.iter_rows(named=True):
+                fused[row["customer_id"]] = list(row["article_ids"])
+            del df
+        else:
+            if budgets is None:
+                budgets = self.registry.get_budgets()
+            if weights is None:
+                weights = self.registry.get_weights()
 
-        fusion = MultiRecallFusion.from_channel_caches(
-            self.channel_cache_dir, budgets=budgets, weights=weights, track_meta=True)
-        fused = fusion.recall_many(self.gt_users, parallel=True)
-        del fusion
+            fusion = MultiRecallFusion.from_channel_caches(
+                self.channel_cache_dir, budgets=budgets, weights=weights, track_meta=True)
+            fused = fusion.recall_many(self.gt_users, parallel=True)
+            del fusion
 
         results = {}
         for k in k_values:

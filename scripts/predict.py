@@ -10,43 +10,29 @@
     python scripts/predict.py -n 5000            # 评估 5000 用户
     python scripts/predict.py --full             # 全量 137 万用户
 """
-import sys, os
-print("[1/8] stdlib ok", flush=True)
-
-import time, argparse, pathlib
+import sys, os, time, argparse, pathlib
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
-print("[2/8] path ok", flush=True)
 
 import numpy as np
-print("[3/8] numpy ok", flush=True)
-
 import polars as pl
-print("[4/8] polars ok", flush=True)
 
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, RANDOM_SEED, TOP_K, ensure_output_dir,
     VISUAL_BACKBONE,
 )
-print("[5/8] config ok", flush=True)
-
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-print("[6/8] data ok", flush=True)
-
 from hm_recommender.recall.user_index import UserIndex
 from hm_recommender.features import FeatureBuilder
-print("[7/8] features ok", flush=True)
-
 from hm_recommender.models import LGBMRanker
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
-print("[8/8] all imports ok", flush=True)
 
 
 def main():
-    print("=== predict.py START ===", flush=True)
     p = argparse.ArgumentParser(description="预测")
-    p.add_argument("--eval-users", "-n", type=int, default=None, help="评估用户数")
+    p.add_argument("--eval-users", "-n", type=int, default=None, help="评估用户数（默认: 全量验证期买家 ~75K）")
+    p.add_argument("--rounds", "-r", type=int, default=1, help="评估轮数（不同 seed，报告 mean±std）")
     p.add_argument("--full", action="store_true", help="全量提交模式")
     p.add_argument("--resume-from", type=str, default=None,
                    help="从已有 parquet 恢复，跳过已完成用户")
@@ -208,39 +194,53 @@ def main():
         print("  全量模式跳过 ONNX (节省内存)", flush=True)
 
     if args.eval_users or not args.full:
-        eval_n = args.eval_users or 10000
+        n_rounds = args.rounds
         v_clean = tc.transform(valid, filter_price=False)
         gt = ground_truth_from_transactions(v_clean)
         all_gt_users = sorted(gt.keys())
-        rng = np.random.RandomState(RANDOM_SEED)
-        n_eval = min(eval_n, len(all_gt_users))
-        # customer_id 已转为 Int32，直接用 int 操作
-        eval_ids = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
-        print(f"评估用户: {len(eval_ids):,} / {len(all_gt_users):,}")
-
-        submissions_list, total_pairs = _predict_loop(
-            fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
-        submissions_list = _cold_start_fill(submissions_list, customers, global_trending, fusion,
-                                            top_k=TOP_K, target_users=set(eval_ids))
-
-        # GT 用 Int32 key 匹配
-        preds = {}
-        for s in submissions_list:
-            preds[s["customer_id"]] = [int(a) for a in s["prediction"].split()]
-        eval_gt = {u: gt[u] for u in eval_ids if u in gt}
-        eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
-        map12 = round(mapk(eval_gt, eval_preds, k=12), 6)
-
-        popular_fallback = fusion._item_pop[:12] if fusion._item_pop else []
-        if popular_fallback:
-            pop_preds = {u: popular_fallback for u in eval_gt}
-            pop_map12 = round(mapk(eval_gt, pop_preds, k=12), 6)
-            print(f"MAP@12: {map12:.6f} (热门 baseline: {pop_map12:.6f})")
+        if args.eval_users:
+            n_eval = min(args.eval_users, len(all_gt_users))
         else:
-            print(f"MAP@12: {map12:.6f}")
+            n_eval = len(all_gt_users)  # 默认全量验证期买家
 
+        map_scores = []
+        for rd in range(n_rounds):
+            seed = RANDOM_SEED + rd
+            rng = np.random.RandomState(seed)
+            eval_ids = sorted(rng.choice(all_gt_users, size=n_eval, replace=False).tolist())
+            if n_rounds > 1:
+                print(f"\n--- Round {rd+1}/{n_rounds} (seed={seed}, {len(eval_ids):,} 用户) ---")
+
+            submissions_list, total_pairs = _predict_loop(
+                fusion, feat_builder, ranker, eval_ids, top_k=TOP_K)
+            submissions_list = _cold_start_fill(submissions_list, customers, global_trending, fusion,
+                                                top_k=TOP_K, target_users=set(eval_ids))
+
+            preds = {}
+            for s in submissions_list:
+                preds[s["customer_id"]] = [int(a) for a in s["prediction"].split()]
+            eval_gt = {u: gt[u] for u in eval_ids if u in gt}
+            eval_preds = {u: p for u, p in preds.items() if u in eval_gt}
+            map12 = round(mapk(eval_gt, eval_preds, k=12), 6)
+            map_scores.append(map12)
+
+            if n_rounds == 1:
+                popular_fallback = fusion._item_pop[:12] if fusion._item_pop else []
+                if popular_fallback:
+                    pop_preds = {u: popular_fallback for u in eval_gt}
+                    pop_map12 = round(mapk(eval_gt, pop_preds, k=12), 6)
+                    print(f"MAP@12: {map12:.6f} (热门 baseline: {pop_map12:.6f})")
+                else:
+                    print(f"MAP@12: {map12:.6f}")
+
+        if n_rounds > 1:
+            mean_m = np.mean(map_scores)
+            std_m = np.std(map_scores)
+            print(f"\nMAP@12: {mean_m:.6f} ± {std_m:.6f} ({n_rounds} rounds)")
+            print(f"  scores: {[f'{s:.6f}' for s in map_scores]}")
+
+        # 最后一轮的结果写 test.csv
         test_path = f"{OUTPUT_DIR}/test.csv"
-        # test.csv 也用 string customer_id
         test_sub = [{**s, "customer_id": int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
                     for s in submissions_list]
         pl.DataFrame(test_sub).write_csv(test_path)

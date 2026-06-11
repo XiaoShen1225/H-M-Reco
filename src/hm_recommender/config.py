@@ -39,9 +39,9 @@ VISUAL_BACKBONE = "vit_b16"
 # ── 负采样比例 ────────────────────────────────────────
 # 实际负样本数受候选池大小隐式约束
 # (n_neg = min(max(MIN_PER_USER, n_pos × RATIO), len(neg_pool)) ≤ RECALL_CANDIDATE_LIMIT)
-NEG_SAMPLING_RATIO = 100  # 正:负 采样的目标乘数，目标比例 1:100
-NEG_MIN_PER_USER = 100    # 每用户最少负样本数（覆盖全部候选池）
-MAX_NEG_PER_USER = 200    # 每用户最大负样本数（>100 候选池确保全覆盖）
+NEG_SAMPLING_RATIO = 30   # 正:负 采样的目标乘数，目标比例 1:30
+NEG_MIN_PER_USER = 30     # 每用户最少负样本数
+MAX_NEG_PER_USER = 300    # 每用户最大负样本数（覆盖全部 300 候选）
 
 # ── 硬件资源 ──────────────────────────────────────────
 # CPU 线程数（None=自动检测，建议笔记本设 4~6 避免卡顿）
@@ -52,14 +52,14 @@ LGB_PARAMS = {
     "objective": "lambdarank",
     "metric": ["ndcg", "map"],
     "boosting": "gbdt",
-    "num_leaves": 16,                    # Optuna v2 (确定性修复后重调)
-    "learning_rate": 0.011252,
+    "num_leaves": 127,
+    "learning_rate": 0.05,
     "feature_fraction": 0.7035,
     "bagging_fraction": 0.81732,
     "bagging_freq": 7,
-    "min_data_in_leaf": 94,
-    "lambda_l1": 9.3146e-08,
-    "lambda_l2": 2.63e-05,
+    "min_data_in_leaf": 100,
+    "lambda_l1": 0.1,
+    "lambda_l2": 0.5,
     "min_sum_hessian_in_leaf": 0.0044741,
     "lambdarank_truncation_level": 25,
     "feature_pre_filter": False,
@@ -82,14 +82,28 @@ DROPPED_FEATURES = {
     "user_bought_product_type_name", "user_bought_colour_group_name",
     "user_bought_section_no", "user_bought_garment_group_no",
     "user_bought_product_group_name",
+    "user_bought_department_no", "user_bought_graphical_appearance_name",
+    "user_bought_index_group_name",
     # user_*_count: 被 share 特征覆盖
     "user_department_no_count", "user_product_type_name_count",
+    "user_section_no_count", "user_product_group_name_count",
+    "user_index_group_name_count", "user_graphical_appearance_name_count",
+    "user_garment_group_no_count", "user_colour_group_name_count",
+    # user_*_share: gain=0
+    "user_section_no_share", "user_product_type_name_share",
+    "user_index_group_name_share", "user_graphical_appearance_name_share",
+    "user_garment_group_no_share", "user_department_no_share",
+    "user_product_group_name_share",
+    # fav_code: gain=0
+    "product_type_name_fav_code", "section_no_fav_code",
+    "colour_group_fav_code", "index_group_name_fav_code",
 }
 
 # ── 训练参数 ──────────────────────────────────────────
-LGB_NUM_ROUNDS = 1000
+LGB_NUM_ROUNDS = 2000
 LGB_EARLY_STOPPING = 30
 TRAIN_CHUNK_USERS = 15000  # 训练阶段每块用户数 (30000 OOM, 5000 偏慢)
+VALID_SPLIT_RATIO = 0.2  # 训练时预留的验证用户比例 (0.0=全部训练, 0.2=80/20 split)
 MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")
 
 # ── 离线预处理中间产物 ──────────────────────────────────

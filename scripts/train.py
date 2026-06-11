@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 import polars as pl
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, ensure_output_dir, VISUAL_BACKBONE,
-    TRAIN_CHUNK_USERS,
+    TRAIN_CHUNK_USERS, VALID_SPLIT_RATIO, RANDOM_SEED,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.data.loader import build_user_id_mapping, convert_customer_ids
@@ -116,9 +116,22 @@ def train_submission(sample_frac=None, full=False):
         meta_lazy=meta_lazy,
     )
 
-    print("训练 LightGBM (全部验证期买家, 无内部 holdout) ...")
+    # 用户级 train/valid split
+    import numpy as np
+    all_uids = samples["customer_id"].unique().to_list()
+    rng = np.random.RandomState(RANDOM_SEED)
+    rng.shuffle(all_uids)
+    n_valid = int(len(all_uids) * VALID_SPLIT_RATIO)
+    valid_users = set(all_uids[:n_valid])
+    train_users = set(all_uids[n_valid:])
+
+    train_df = samples.filter(pl.col("customer_id").is_in(train_users))
+    valid_df = samples.filter(pl.col("customer_id").is_in(valid_users))
+    print(f"训练 {len(train_users):,} 用户 ({train_df.height:,} 样本), "
+          f"验证 {len(valid_users):,} 用户 ({valid_df.height:,} 样本)")
+
     ranker = LGBMRanker()
-    eval_info = ranker.fit(samples)
+    eval_info = ranker.fit(train_df, valid_df)
     for k in sorted(eval_info.keys()):
         print(f"  {k}: {eval_info[k]:.6f}" if isinstance(eval_info[k], float) else f"  {k}: {eval_info[k]}")
 

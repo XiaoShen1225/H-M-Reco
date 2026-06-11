@@ -15,20 +15,22 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--channel", "-c", default=None, help="单通道名（默认: 所有已启用通道）")
 parser.add_argument("--full", action="store_true", help="使用 cache_full/ 生产缓存")
 parser.add_argument("--fusion", action="store_true", help="同时评估融合召回（单通道模式下默认不跑）")
+parser.add_argument("--fusion-only", "-fo", action="store_true", help="仅评估融合召回，跳过逐通道")
 args = parser.parse_args()
 
 h = EvalHarness(full=args.full, valid_days=7)
 
 # ── 通道评估 ──
-channels = [args.channel] if args.channel else h.registry.enabled_names()
-for ch, r in h.evaluate_channels(channels=channels).items():
-    print(f"\n[{ch}]")
-    for k in [100, 300]:
-        print(f"  R@{k}={r[f'R@{k}']:.4f}", end="")
-    print(f"  avg={r['avg_cands']:.0f}/user  n_users={r['n_users']:,}")
+if not args.fusion_only:
+    channels = [args.channel] if args.channel else h.registry.enabled_names()
+    for ch, r in h.evaluate_channels(channels=channels).items():
+        print(f"\n[{ch}]")
+        for k in [100, 300]:
+            print(f"  R@{k}={r[f'R@{k}']:.4f}", end="")
+        print(f"  avg={r['avg_cands']:.0f}/user  n_users={r['n_users']:,}")
 
-# ── 融合评估（全通道默认跑，单通道需显式 --fusion）──
-run_fusion = (args.channel is None) or args.fusion
+# ── 融合评估（--fusion-only / 全通道默认跑 / 单通道需显式 --fusion）──
+run_fusion = args.fusion_only or (args.channel is None) or args.fusion
 if run_fusion:
     print(f"\n{'='*50}")
     print("融合召回评估 (MultiRecallFusion)")

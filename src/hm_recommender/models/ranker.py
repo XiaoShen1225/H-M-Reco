@@ -50,7 +50,8 @@ class LGBMRanker:
         dtrain = lgb.Dataset(
             X_train, label=y_train, group=train_groups, feature_name=feat_cols)
 
-        if valid_df is not None:
+        has_valid = valid_df is not None
+        if has_valid:
             valid_df = valid_df.sort("customer_id")
             X_valid = self._to_numpy(valid_df, feat_cols)
             y_valid = self._to_numpy(valid_df, ["label"]).ravel()
@@ -80,7 +81,7 @@ class LGBMRanker:
 
         self._onnx_session = None
 
-        if valid_df is not None:
+        if has_valid:
             valid_scores = self.model.best_score["valid"]
             logger.info(f"LightGBM valid metric keys: {sorted(valid_scores.keys())}")
             self._eval_result = {"best_iteration": self.model.best_iteration}
