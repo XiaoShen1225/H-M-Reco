@@ -239,7 +239,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
     """
     import os, tempfile, shutil
 
-    MAX_PAIRS_PER_CHUNK = 1_350_000  # Win/Polars 1.41.2: 1.5M 对以上可能 segfault
+    MAX_PAIRS_PER_CHUNK = 6_000_000  # 20K users × 300 candidates, 减少扫盘次数
     MIN_CHUNK_USERS = 500
     MAX_CHUNK_USERS = 30000
     EST_PAIRS_PER_USER = 300  # RECALL_CANDIDATE_LIMIT=300
