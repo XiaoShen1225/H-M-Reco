@@ -134,7 +134,7 @@ def save_channel_cache_streaming(channel_name, channel, test_users, k, full=Fals
         del cands, chunk; gc.collect()
 
     if part_paths:
-        pl.scan_parquet(part_paths).sink_parquet(parquet_path, compression="zstd")
+        pl.scan_parquet(part_paths).sort(["user_id", "rank"]).sink_parquet(parquet_path, compression="zstd")
     else:
         pl.DataFrame({"user_id": [], "article_id": [], "rank": []},
                      schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32}

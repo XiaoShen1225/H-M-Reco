@@ -453,14 +453,14 @@ for ch in models:
     if os.path.exists(out_path) and not args.force:
         print(f"  [{ch}] 跳过 (已存在, 用 -f 覆盖)")
         continue
-    pl.scan_parquet(parts).select(["user_id", "article_id", "rank"]).sink_parquet(
+    pl.scan_parquet(parts).select(["user_id", "article_id", "rank"]).sort(["user_id", "rank"]).sink_parquet(
         out_path, compression="zstd")
     print(f"  [{ch}] → {ch}_reranked.parquet ({len(parts)} parts)")
 
 # 合并 recall_cands.parquet
 cands_path = os.path.join(REC_CACHE, "recall_cands.parquet")
 if fusion_parts:
-    pl.scan_parquet(fusion_parts).sink_parquet(cands_path, compression="zstd")
+    pl.scan_parquet(fusion_parts).sort("customer_id").sink_parquet(cands_path, compression="zstd")
     print(f"  recall_cands.parquet ({len(fusion_parts)} parts)")
 
 # 空 recall_meta (生产模式)
