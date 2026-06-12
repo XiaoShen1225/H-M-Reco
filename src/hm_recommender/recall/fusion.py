@@ -471,6 +471,14 @@ class CachedChannel:
 
     def recall_many(self, user_ids: list, k: int = 300) -> dict[int, list[int]]:
         result = {}
+        # 若已全量加载，直接走内存 dict
+        if hasattr(self, "_all_dict") and self._all_dict is not None:
+            for uid in user_ids:
+                uid_int = int(uid)
+                aids = self._all_dict.get(uid_int)
+                result[uid_int] = aids[:k] if aids else []
+            return result
+
         uncached = []
         for uid in user_ids:
             uid_int = int(uid)
@@ -502,6 +510,66 @@ class CachedChannel:
                     result[uid] = []
 
         return result
+
+    def recall_range_df(self, min_uid: int, max_uid: int) -> pl.DataFrame:
+        """范围查询 → Polars DataFrame，不经 Python dict 中间层。
+
+        返回 (user_id, article_id, rank) 三列，用于向量化 RRF 融合。
+        """
+        import time
+        t0 = time.time()
+        print(f"    {self.name}: 扫描 [{min_uid}, {max_uid}] ...", flush=True)
+        result = (
+            self._lazy_df
+            .filter((pl.col("user_id") >= min_uid) & (pl.col("user_id") <= max_uid))
+            .sort(["user_id", "rank"])
+            .collect()
+        )
+        print(f"    {self.name}: {result.height:,} 行 ({time.time()-t0:.0f}s)", flush=True)
+        return result
+
+    def recall_range(self, min_uid: int, max_uid: int, k: int = 300) -> dict[int, list[int]]:
+        """范围查询: 利用 parquet row group min/max 统计做 predicate pushdown。
+
+        user_id 已排序时，只读取覆盖 [min_uid, max_uid] 的 row group。
+        """
+        grouped = (
+            self._lazy_df
+            .filter((pl.col("user_id") >= min_uid) & (pl.col("user_id") <= max_uid))
+            .sort(["user_id", "rank"])
+            .group_by("user_id")
+            .agg(pl.col("article_id"))
+            .collect()
+        )
+        result = {}
+        for row in grouped.iter_rows(named=True):
+            result[int(row["user_id"])] = [int(a) for a in row["article_id"]][:k]
+        return result
+
+    def load_all(self) -> dict[int, list[int]]:
+        """全量加载: 单次 group_by 扫描，返回 {uid: [aid]} 常驻内存。
+
+        用于 full 模式融合，消除 per-chunk is_in() 导致的数百次重复扫盘。
+        单通道 ~1.6 GB dict，调用方需顺序加载以控制峰值内存。
+        """
+        if hasattr(self, "_all_dict") and self._all_dict is not None:
+            return self._all_dict
+        import time
+        t0 = time.time()
+        print(f"    {self.name}: 扫描+分组中 ...", flush=True)
+        grouped = (
+            self._lazy_df
+            .sort(["user_id", "rank"])
+            .group_by("user_id")
+            .agg(pl.col("article_id"))
+            .collect()
+        )
+        print(f"    {self.name}: 构建 dict ({len(grouped):,} 用户, {time.time()-t0:.0f}s) ...", flush=True)
+        self._all_dict = {}
+        for row in grouped.iter_rows(named=True):
+            self._all_dict[int(row["user_id"])] = [int(a) for a in row["article_id"]]
+        print(f"    {self.name}: {len(self._all_dict):,} 用户 ({time.time()-t0:.0f}s)", flush=True)
+        return self._all_dict
 
     def recall_one(self, user_id, k: int = 300) -> list[int]:
         results = self.recall_many([user_id], k=k)

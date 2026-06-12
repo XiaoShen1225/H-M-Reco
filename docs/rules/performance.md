@@ -93,6 +93,22 @@
 > **正确**：保持惰性扫描 `pl.scan_parquet().filter().collect()` 按 chunk 查询。如需索引，用 Polars `group_by` 或 `partition_by`。
 > **检测**：`grep -rn "iter_rows.*named.*True" src/` 审查是否将结果存入全量 dict/set（跨 chunk 累积）。
 
+> **R115** — Parquet MUST 按查询键排序以保证 predicate pushdown
+> **规则**：用于 `is_in()` 或范围过滤的 parquet 文件 MUST 在写入时按查询键排序。所有通道 parquet (`{ch}.parquet`, `{ch}_reranked.parquet`) MUST 按 `["user_id", "rank"]` 排序；融合缓存 (`recall_cands.parquet`, `recall_meta.parquet`) MUST 按 `customer_id` 排序。
+> **原因**：未排序的 parquet 上做 `is_in(large_set)` 无法利用 row group min/max 统计做 predicate pushdown，每 chunk 全表扫描 400M 行 → 通道读取 30-50s/chunk。排序后范围过滤只读 ~3.7% row group → 1-2s/channel。`apply_reranker.py` 产出的 `_reranked.parquet` 已是排序的（lexsort by uid），但 `run_recall.py` 产出的原始通道 parquet 需通过 `save_channel_cache_streaming()` 写入时加 `.sort(["user_id", "rank"])`。
+> **检测**：`grep -rn "sink_parquet" scripts/recall_channels/_base.py` 确认有 `.sort()` 前缀。
+> **一次性迁移**：`scripts/sort_channels.py --full` 和 `scripts/sort_reranked.py` 可对已有 parquet 原地排序。
+
+> **R116** — 融合范围过滤替代 is_in()
+> **规则**：`fusion.py --full` 和 `rerank_fuse.py` Phase 2 中，对已排序的 parquet 做用户查询时 MUST 使用范围过滤 `(user_id >= min) & (user_id <= max)` 而非 `is_in(set)`。chunk 用户 MUST 按排序顺序切片（`all_users[ci:ci+CHUNK]`）。
+> **原因**：`is_in(50000_set)` 逐行哈希判定，无视 row group 统计 → 全表扫描。范围过滤利用 row group min/max 跳过 96%+ row group → 1-2s vs 30-50s。前提：parquet 已按 R115 排序。
+> **检测**：审查 `fusion.py` 和 `rerank_fuse.py` 全量路径是否使用 `recall_range()` 或 `recall_range_df()`（含范围过滤）而非 `is_in()`。
+
+> **R117** — 融合 RRF 禁止单次 group_by 100M+ 行
+> **规则**：`fusion.py` 或 `rerank_fuse.py` 做 RRF 融合时，禁止对 100M+ 行 DataFrame 做单次 `group_by(["user_id", "article_id"])`。MUST 先按 user_id 分 4 区，各区分开 group_by 后 concat 结果。
+> **原因**：8 通道 × 50K 用户 × budget=300 = 101M 行。单次 group_by 哈希 101M 行 → 5+ 分钟无响应（疑似卡死）。4 分区各 ~25M 行 → 每区 5-10s → 总计 20-40s。`recall_range()` 内部 group_by 仅按 user_id（50K 组），规模可控。
+> **检测**：审查 `fusion.py` full 模式是否有 4 分区循环 + `group_by`。`rerank_fuse.py` Phase 2 同理。
+
 > **R114** — Polars list.eval 禁止 cast 类型转换
 > **规则**：`list.eval(pl.element().cast(...))` 在 Polars 1.41.2 不支持，抛出 `InvalidOperationError`。MUST 在 `implode()` 之前完成列级类型转换和格式化。
 > **原因**：`list.eval` 内 `cast(Int32, Utf8)` 失败，即使通过 Int64 中转也不行。

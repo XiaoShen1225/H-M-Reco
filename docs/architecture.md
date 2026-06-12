@@ -31,12 +31,16 @@ H&M/
 │   └── submission.csv                     # Kaggle 提交文件
 ├── scripts/
 │   ├── run_recall.py                      # 融合召回入口（支持 --full）
+│   ├── fusion.py                          # 独立融合脚本（RRF + 缓存写入）
+│   ├── rerank_fuse.py                     # 重排融合一体化（推荐生产路径）
 │   ├── prepare_features.py                # 特征构建入口
 │   ├── train.py                           # 模型训练入口（支持 5 折 CV）
 │   ├── predict.py                         # 预测 / 提交生成
 │   ├── evaluate.py                        # 端到端评估
 │   ├── eval_channels.py                   # 逐通道 Recall 评估
 │   ├── tune_recall.py                     # Optuna 调参（budget + weight）
+│   ├── sort_channels.py                   # 对原始通道 parquet 按 user_id 排序
+│   └── sort_reranked.py                   # 对 _reranked.parquet 按 user_id 排序
 │   └── recall_channels/                   # 逐通道缓存生成脚本
 │       ├── _base.py                       # 共享基类（prepare_data, save）
 │       ├── recall_rule.py
@@ -237,17 +241,50 @@ articles.csv  customers.csv  transactions.csv
 
 ## 6. 融合机制
 
-`MultiRecallFusion._union_merge()` — 共识排序：
+`MultiRecallFusion` 使用 **Weighted RRF (Reciprocal Rank Fusion)** 进行跨通道候选融合：
 
 ```
-排序优先级：共识数 DESC → 权重和 DESC → 最优排名 ASC
+score(article) = Σ weight_channel / (K + 1 + rank_channel)
+其中 K=60, rank 从 0 开始
 ```
 
-1. 各通道按 budget 召回 N 个候选
-2. 合并所有候选，统计每个 item：出现在几个通道、总权重、最优排名
-3. 按共识数降序排列，截断至 `RECALL_CANDIDATE_LIMIT`
+融合流程：
+1. 各通道按 budget 召回候选（当前全部 budget=300）
+2. 每个候选计算 `rrf_score = weight / (K + 1 + rank)`
+3. 按 `(user_id, article_id)` group_by → 聚合 `rrf_score.sum()` + 记录最佳来源通道 (`best_ch`/`best_ch_rank`)
+4. 按 `rrf_score` 降序排列，截断至 `RECALL_CANDIDATE_LIMIT`
+5. 生成 `recall_meta.parquet`：每个 (user, article) 的来源通道和排名
 
-问题：共识排序压制单通道的独特推荐（如 item2vec 独到的候选因"共识数=1"被排到末尾）。
+### 全量模式优化 (R115-R117)
+
+`fusion.py --full` 和 `rerank_fuse.py` 使用 3 层性能优化：
+
+```
+1. 范围过滤 (R115-R116): filter (user_id >= min) & (user_id <= max)
+   → 利用 parquet row group min/max 统计跳过 96%+ row group
+   → 1-2s/channel vs is_in() 的 30-50s
+
+2. 4 分区 group_by (R117): 每个 50K chunk 内按 user_id 分 4 区
+   → 各区 ~25M 行 group_by (秒级完成)
+   → 避免单次 group_by 100M+ 行卡死 (5+ 分钟)
+
+3. Polars 原生处理: 零 Python dict/for 循环，全流程 Polars DataFrames
+   → 避免 Python 对象开销 + GC 压力
+```
+
+### 重排融合一体化 (`rerank_fuse.py`)
+
+推荐生产路径，将通道内重排和跨通道融合在同一个流程中完成：
+
+```
+Phase 1: 加载 LightGBM 重排器 → 对 8 通道 _reranked.parquet 打分 → 写入 per-chunk 临时 parquet
+Phase 2: 分 chunk 读取所有通道重排分片 → RRF 融合 (范围过滤 + 4 分区 group_by) + meta 追踪
+Phase 3: 合并所有临时 per-chunk 分片 → 写入 recall_cands.parquet + recall_meta.parquet
+```
+
+优势：避免 `apply_reranker.py --all` (8 次独立运行) + `fusion.py --full` (独立运行) 的重复扫描。
+
+问题：共识排序压制单通道的独特推荐（如 item2vec 独到的候选因"共识数=1"被排到末尾）。**RRF 权重和已替代旧的共识排序机制。**
 
 ---
 
@@ -271,12 +308,16 @@ articles.csv  customers.csv  transactions.csv
 | 脚本 | 用途 | 模式要求 |
 |------|------|----------|
 | `run_recall.py` | 构建融合召回 + 写入缓存 | `--full` 开关控制 |
+| `fusion.py` | 从通道 parquet RRF 融合 | `--full` 开启范围过滤+分区 |
+| `rerank_fuse.py` | 重排+融合一体化（推荐） | 支持采样和全量 |
 | `prepare_features.py` | 预计算特征 → Feature Store | 自动检测 |
 | `train.py` | 训练 LGBMRanker | 支持 `--cv` 5 折交叉验证 |
 | `predict.py` | 生成预测 | `--full` 切换提交/评估 |
 | `evaluate.py` | 端到端评估 MAP@12 | **eval 模式** |
 | `eval_channels.py` | 逐通道 Recall@K | **eval 模式**（禁止 full） |
 | `tune_recall.py` | Optuna 调参 budget+weight | **eval 模式**（禁止 full） |
+| `sort_channels.py` | 对原始通道 parquet 排序 | `--full` 开关控制 |
+| `sort_reranked.py` | 对 _reranked.parquet 排序 | 操作 eval 缓存 |
 | `recall_channels/recall_*.py` | 生成单通道缓存 | `--full` 开关控制 |
 
 ---
@@ -312,14 +353,20 @@ python scripts/evaluate.py
 ```bash
 # 1. 构建 full 模式通道缓存
 python scripts/recall_channels/recall_rule.py --full
-# ... 全部通道
+# ... 全部 8 个启用通道
 
-# 2. 构建特征
+# 1a. 对原始通道 parquet 排序（如需）
+python scripts/sort_channels.py --full
+
+# 2. 通道内重排 + RRF 融合一体化
+python scripts/rerank_fuse.py --full
+
+# 3. 构建特征
 python scripts/prepare_features.py --full
 
-# 3. 训练模型
+# 4. 训练模型
 python scripts/train.py --full
 
-# 4. 生成提交
+# 5. 生成提交
 python scripts/predict.py --full
 ```

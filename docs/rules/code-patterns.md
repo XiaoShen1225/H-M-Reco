@@ -71,3 +71,29 @@
 ### 实验框架模式
 
 所有实验（调参、消融、A/B）通过 `ExperimentTracker` 记录结构化 JSON，而非散落日志。`SUMMARY.md` 提供扁平摘要供对比。
+
+### 融合 meta 追踪模式
+
+任何执行 RRF 融合的代码 MUST 同时追踪每个候选的 **最佳来源通道** (`best_ch`) 和 **通道内排名** (`best_ch_rank`)：
+
+```python
+agg = part.group_by(["user_id", "article_id"]).agg([
+    pl.col("rrf_score").sum(),
+    pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
+    pl.col("rank").min().alias("best_ch_rank"),
+])
+```
+
+写入 `recall_meta.parquet` 时必须包含真实的 `channel` 和 `rank` 列，禁止空 DataFrame 占位。predict 特征构建依赖此信息（`meta_best_channel`、`meta_channel_count` 等）。
+
+### 重排融合一体化模式
+
+生产环境中通道内重排和跨通道融合应在一个脚本中完成，避免重复扫描同一 parquet：
+
+```
+apply_reranker.py (逐通道) + fusion.py (再次读所有通道)
+  → 8 个通道 parquet 被扫描 2 次 (重排阶段 1 次 + 融合阶段 1 次)
+  → rerank_fuse.py: 每个通道 parquet 只扫描 1 次
+```
+
+Phase 2 融合和 Phase 1 重排可在同一次运行中完成，meta 追踪也嵌入 Phase 2 无需额外扫描。

@@ -18,7 +18,9 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 |------|------|
 | `python scripts/run_recall.py` | 运行所有通道召回脚本 |
 | `python scripts/recall_channels/apply_reranker.py` | 通道内 LightGBM 重排 |
-| `python scripts/fusion.py` | 融合召回缓存构建 |
+| `python scripts/fusion.py` | 融合召回缓存构建（8 通道 RRF） |
+| `python scripts/fusion.py --full` | 生产全量融合（范围过滤 + 4 分区 group_by） |
+| `python scripts/rerank_fuse.py` | 重排融合一体化（推荐，替代 apply_reranker + fusion） |
 | `python scripts/prepare_features.py` | 重建 Feature Store |
 | `python scripts/train.py` | 训练 LightGBM 排序模型 |
 | `python scripts/predict.py` | 全量 75K 评估 MAP@12 |
@@ -26,6 +28,8 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/predict.py --full` | Kaggle Submission |
 | `python scripts/eval_channels.py` | 逐通道 Recall@100/300 |
 | `python scripts/eval_channels.py --fusion-only` | 仅融合 Recall@300 |
+| `python scripts/sort_channels.py --full` | 对 8 个原始通道 parquet 按 user_id 排序 |
+| `python scripts/sort_reranked.py` | 对 _reranked.parquet 按 user_id 排序 |
 
 ## 规范路由（★）
 
@@ -55,8 +59,8 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 
 ## P0 规则摘要
 
-- **R001-R004 (数据完整性)**：双缓存隔离，eval 禁 full=True，cache_full 白名单，通道变更后 MUST 重建缓存 → `docs/rules/data-integrity.md`
-- **R101-R114 (性能)**：峰值 ≤12GB, chunk_users=15000, 全链路 Int32, 禁止 streaming=True/大列 to_list/全量 join 后分批/dict 存 137 万用户/list-of-tuples 构建 DF/累积 chunk/iter_rows 转全量 dict/list.eval cast → `docs/rules/performance.md`
+- **R001-R005 (数据完整性)**：双缓存隔离，eval 禁 full=True，cache_full 白名单，通道变更后 MUST 重建缓存，recall_meta.parquet MUST 含真实通道来源 → `docs/rules/data-integrity.md`
+- **R101-R117 (性能)**：峰值 ≤12GB, chunk_users=15000, 全链路 Int32, 禁止 streaming=True/大列 to_list/全量 join 后分批/dict 存 137 万用户/list-of-tuples 构建 DF/累积 chunk/iter_rows 转全量 dict/list.eval cast, Parquet MUST 按查询键排序 (R115), 融合范围过滤替代 is_in (R116), RRF 禁止单次 group_by 100M+ 行 (R117) → `docs/rules/performance.md`
 - **R201, R205-R206 (编码模式)**：通道定义唯一来源 `experiment.py`, 实验结果 MUST 留档 `docs/RESULTS.md`, user_id 全管线 Int32 → `docs/rules/code-patterns.md`
 
 ## 验证门禁

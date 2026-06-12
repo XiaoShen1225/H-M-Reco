@@ -381,58 +381,101 @@ with ThreadPoolExecutor(max_workers=n_workers) as ex:
         print(f"  [{ch}] {n_rows:,} 行 → {len(parts)} chunks ({elapsed:.0f}s) {msg}")
 
 # ═══════════════════════════════════════════════
-# 6. Phase 2: 逐 chunk RRF 融合
+# 6. Phase 2: 逐 chunk RRF 融合 (Polars 分区 group_by + meta)
 # ═══════════════════════════════════════════════
 print(f"\n{'='*60}")
 print(f"Phase 2: 逐 chunk RRF 融合 ({n_chunks} chunks)")
 print(f"{'='*60}")
 
 fusion_parts = []
+meta_part_paths = []
 k_rrf = 60
+limit = RECALL_CANDIDATE_LIMIT
 
 for ci in range(n_chunks):
     t_c = time.time()
-    # 收集所有通道在此 chunk 的 part
-    chunk_dfs = {}
+    # 收集所有通道在此 chunk 的 part → Polars DataFrame
+    dfs = []
     for ch in models:
         pp = rerank_parts.get(ch, {}).get(ci)
         if pp and os.path.exists(pp):
-            chunk_dfs[ch] = pl.read_parquet(pp)
+            df_ch = pl.read_parquet(pp).select(["user_id", "article_id", "rank"])
+            w = WEIGHTS.get(ch, 1)
+            df_ch = df_ch.with_columns([
+                pl.lit(ch).alias("channel"),
+                pl.lit(w, dtype=pl.Float32).alias("weight"),
+                (pl.lit(w, dtype=pl.Float32) / (k_rrf + 1 + pl.col("rank").cast(pl.Float32)))
+                .alias("rrf_score"),
+            ])
+            dfs.append(df_ch)
 
-    if not chunk_dfs:
+    if not dfs:
         continue
+    df = pl.concat(dfs)
+    del dfs
 
-    # RRF 融合: 逐用户计算 score = Σ weight / (k + 1 + rank)
-    uid_scores = {}  # {uid: {aid: score}}
-    for ch_name, df in chunk_dfs.items():
-        w = WEIGHTS.get(ch_name, 1)
-        for row in df.iter_rows(named=True):
-            uid = row["user_id"]
-            aid = row["article_id"]
-            rank = row["rank"]
-            rrf = w / (k_rrf + 1 + rank)
-            if uid not in uid_scores:
-                uid_scores[uid] = {}
-            uid_scores[uid][aid] = uid_scores[uid].get(aid, 0.0) + rrf
+    # 按 user_id 分区 group_by（4 分区，避免单次 120M 行 group_by 卡死）
+    uids_chunk = df["user_id"].unique().sort()
+    if uids_chunk.len() == 0:
+        del df; continue
+    u_min, u_max = uids_chunk.min(), uids_chunk.max()
+    N_PARTS = 4
+    part_size = max(1, (u_max - u_min + 1) // N_PARTS)
+    agg_parts = []
+    for p in range(N_PARTS):
+        p_min = u_min + p * part_size
+        p_max = p_min + part_size - 1 if p < N_PARTS - 1 else u_max
+        part = df.filter((pl.col("user_id") >= p_min) & (pl.col("user_id") <= p_max))
+        if part.height == 0:
+            continue
+        agg = part.group_by(["user_id", "article_id"]).agg([
+            pl.col("rrf_score").sum(),
+            pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
+            pl.col("rank").min().alias("best_ch_rank"),
+        ])
+        agg_parts.append(agg)
+    del df
 
-    # 每用户 top 300
-    fused_rows = []
-    for uid, aid_scores in uid_scores.items():
-        top = sorted(aid_scores.items(), key=lambda x: -x[1])[:RECALL_CANDIDATE_LIMIT]
-        fused_rows.append((uid, [aid for aid, _ in top]))
+    if not agg_parts:
+        continue
+    agg_df = pl.concat(agg_parts).sort(["user_id", "rrf_score"], descending=[False, True])
+    del agg_parts
+    top_df = agg_df.group_by("user_id").head(limit)
+    del agg_df
 
-    if fused_rows:
+    # 收集 cands + meta
+    cands_chunk = {}
+    meta_rows = []
+    for row in top_df.iter_rows(named=True):
+        uid = int(row["user_id"])
+        aid = int(row["article_id"])
+        cands_chunk.setdefault(uid, []).append(aid)
+        meta_rows.append((uid, aid, str(row["best_ch"]), int(row["best_ch_rank"])))
+    del top_df
+
+    # 写 cands part
+    if cands_chunk:
         fpart_path = os.path.join(tmpdir, f"fusion_part_{ci:05d}.parquet")
         pl.DataFrame({
-            "customer_id": pl.Series([r[0] for r in fused_rows], dtype=pl.Int32),
-            "article_ids": [r[1] for r in fused_rows],
+            "customer_id": pl.Series(list(cands_chunk.keys()), dtype=pl.Int32),
+            "article_ids": list(cands_chunk.values()),
         }).write_parquet(fpart_path)
         fusion_parts.append(fpart_path)
 
-    if (ci + 1) % 5 == 0 or ci == n_chunks - 1:
-        print(f"  chunk {ci+1}/{n_chunks} ({len(fused_rows)} users) {time.time()-t_c:.1f}s", flush=True)
+    # 写 meta part
+    if meta_rows:
+        meta_part_path = os.path.join(tmpdir, f"fusion_meta_{ci:05d}.parquet")
+        pl.DataFrame(meta_rows, schema={
+            "customer_id": pl.Int32, "article_id": pl.Int32,
+            "channel": pl.Utf8, "rank": pl.Int32,
+        }, orient="row").sort(["customer_id", "article_id"]).write_parquet(meta_part_path)
+        meta_part_paths.append(meta_part_path)
 
-    del chunk_dfs, uid_scores, fused_rows; gc.collect()
+    if (ci + 1) % 5 == 0 or ci == n_chunks - 1:
+        print(f"  chunk {ci+1}/{n_chunks} ({len(cands_chunk)} users, "
+              f"{len(meta_rows):,} meta) {time.time()-t_c:.0f}s", flush=True)
+
+    del cands_chunk, meta_rows; gc.collect()
 
 # ═══════════════════════════════════════════════
 # 7. Phase 3: 合并 part → 最终 parquet
@@ -463,10 +506,15 @@ if fusion_parts:
     pl.scan_parquet(fusion_parts).sort("customer_id").sink_parquet(cands_path, compression="zstd")
     print(f"  recall_cands.parquet ({len(fusion_parts)} parts)")
 
-# 空 recall_meta (生产模式)
+# 合并 recall_meta.parquet
 meta_path = os.path.join(REC_CACHE, "recall_meta.parquet")
-pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32,
-                     "channel": pl.Utf8, "rank": pl.Int32}).write_parquet(meta_path)
+if meta_part_paths:
+    pl.scan_parquet(meta_part_paths).sort(["customer_id", "article_id"]).sink_parquet(
+        meta_path, compression="zstd")
+    print(f"  recall_meta.parquet ({len(meta_part_paths)} parts)")
+else:
+    pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32,
+                         "channel": pl.Utf8, "rank": pl.Int32}).write_parquet(meta_path)
 
 print(f"  合并完成 ({time.time()-t_merge:.0f}s)")
 

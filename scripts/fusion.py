@@ -78,14 +78,82 @@ def main():
     pathlib.Path(rec_cache_dir).mkdir(parents=True, exist_ok=True)
 
     if args.full:
+        # ── 全量模式: 范围过滤 + Polars 分区 group_by RRF ──
+        # recall_range_df 利用 parquet predicate pushdown（只读相关 row group）
+        # 每 chunk 内 4 分区 group_by，避免单次 100M+ 行哈希爆炸
         CHUNK = 50000
+        RRF_K = 60
+        limit = RECALL_CANDIDATE_LIMIT
         tmpdir = tempfile.mkdtemp()
         part_paths = []
         meta_part_paths = []
+        total_chunks = (len(all_users) + CHUNK - 1) // CHUNK
 
         for ci in range(0, len(all_users), CHUNK):
             chunk = all_users[ci:ci + CHUNK]
-            cands_chunk = fusion.recall_many(chunk, limit=RECALL_CANDIDATE_LIMIT)
+            chunk_min, chunk_max = chunk[0], chunk[-1]
+            t_chunk = time.time()
+
+            # 1. 各通道读 Polars DataFrame（范围过滤，零 group_by）
+            dfs = []
+            for ch_name in CHANNELS:
+                ch = fusion.channels[ch_name]
+                df_ch = ch.recall_range_df(chunk_min, chunk_max)
+                if df_ch.height == 0:
+                    continue
+                w = weights.get(ch_name, 1)
+                budget = budgets.get(ch_name, 100)
+                df_ch = (df_ch
+                    .filter(pl.col("rank") < budget)
+                    .with_columns([
+                        pl.lit(ch_name).alias("channel"),
+                        pl.lit(w, dtype=pl.Float32).alias("weight"),
+                        (pl.lit(w, dtype=pl.Float32) / (RRF_K + 1 + pl.col("rank").cast(pl.Float32)))
+                        .alias("rrf_score"),
+                    ]).select(["user_id", "article_id", "rrf_score", "rank", "channel"]))
+                dfs.append(df_ch)
+
+            if not dfs:
+                continue
+            df = pl.concat(dfs)
+            del dfs
+            n_total = df.height
+
+            # 2. 按 user_id 分 4 区各自 group_by
+            N_PARTS = 4
+            part_size = max(1, (chunk_max - chunk_min + 1) // N_PARTS)
+            agg_parts = []
+            for p in range(N_PARTS):
+                p_min = chunk_min + p * part_size
+                p_max = p_min + part_size - 1 if p < N_PARTS - 1 else chunk_max
+                part = df.filter((pl.col("user_id") >= p_min) & (pl.col("user_id") <= p_max))
+                if part.height == 0:
+                    continue
+                agg = part.group_by(["user_id", "article_id"]).agg([
+                    pl.col("rrf_score").sum(),
+                    pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
+                    pl.col("rank").min().alias("best_ch_rank"),
+                ])
+                agg_parts.append(agg)
+            del df
+
+            if not agg_parts:
+                continue
+            agg_df = pl.concat(agg_parts).sort(["user_id", "rrf_score"], descending=[False, True])
+            del agg_parts
+            top_df = agg_df.group_by("user_id").head(limit)
+            del agg_df
+
+            # 3. 收集 cands + meta
+            cands_chunk = {}
+            meta_rows = []
+            for row in top_df.iter_rows(named=True):
+                uid = int(row["user_id"])
+                aid = int(row["article_id"])
+                cands_chunk.setdefault(uid, []).append(aid)
+                meta_rows.append((uid, aid, str(row["best_ch"]), int(row["best_ch_rank"])))
+            del top_df
+
             if cands_chunk:
                 part_df = pl.DataFrame({
                     "customer_id": pl.Series(list(cands_chunk.keys()), dtype=pl.Int32),
@@ -94,14 +162,8 @@ def main():
                 part_path = os.path.join(tmpdir, f"part_{ci//CHUNK:05d}.parquet")
                 part_df.write_parquet(part_path)
                 part_paths.append(part_path)
-            # 逐 chunk 提取 meta (LRU cache 容量=50K, 刚好覆盖一个 chunk)
-            chunk_meta = fusion.get_all_recall_meta(chunk)
-            if chunk_meta:
-                meta_rows = []
-                for uid, items in chunk_meta.items():
-                    for aid, info in items.items():
-                        meta_rows.append((int(uid), int(aid),
-                                         str(info["channel"]), int(info["rank"])))
+
+            if meta_rows:
                 meta_df = pl.DataFrame(meta_rows, schema={
                     "customer_id": pl.Int32, "article_id": pl.Int32,
                     "channel": pl.Utf8, "rank": pl.Int32,
@@ -109,10 +171,11 @@ def main():
                 meta_part_path = os.path.join(tmpdir, f"meta_{ci//CHUNK:05d}.parquet")
                 meta_df.write_parquet(meta_part_path)
                 meta_part_paths.append(meta_part_path)
-                del meta_rows, meta_df
-            if (ci // max(1, CHUNK)) % 10 == 0:
-                print(f"  chunk {ci//CHUNK + 1}: {len(chunk)} users → {len(cands_chunk)} recalled")
-            del cands_chunk, chunk, chunk_meta; gc.collect()
+
+            print(f"  chunk {ci//CHUNK + 1}/{total_chunks}: {n_total:,} 行 → "
+                  f"{len(cands_chunk):,} users, {len(meta_rows):,} meta "
+                  f"({time.time()-t_chunk:.0f}s)")
+            del cands_chunk, meta_rows, chunk; gc.collect()
 
         if part_paths:
             pl.scan_parquet(part_paths).sink_parquet(
