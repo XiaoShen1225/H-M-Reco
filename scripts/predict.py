@@ -73,7 +73,7 @@ def main():
     max_date = transactions["t_dat"].max()
     valid_start = max_date - timedelta(days=7)
     history = transactions.filter(pl.col("t_dat") < valid_start)
-    valid = transactions.filter(pl.col("t_dat") >= valid_start)
+    valid = transactions.filter(pl.col("t_dat") >= valid_start) if not args.full else None
     del transactions  # 释放原始 31M 行表 (~2.5 GB)
 
     cc = CustomerCleaner().fit(customers)
@@ -254,7 +254,7 @@ def main():
         print(f"  → {len(all_users_arr):,} 用户, shuffle...", flush=True)
         rng = np.random.RandomState(RANDOM_SEED)
         rng.shuffle(all_users_arr)
-        all_users = sorted(all_users_arr.tolist())
+        all_users = all_users_arr.tolist()
         del all_users_arr
         print(f"全量用户: {len(all_users):,}", flush=True)
 

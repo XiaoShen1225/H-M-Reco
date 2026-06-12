@@ -48,7 +48,7 @@ def main():
     t1 = time.time()
     budgets = ChannelRegistry().get_budgets()
     weights = ChannelRegistry().get_weights()
-    track_meta = not args.full
+    track_meta = True  # 始终追踪 meta，保证 train/predict 特征一致
     fusion = MultiRecallFusion.from_channel_caches(
         ch_cache_dir, budgets=budgets, weights=weights, track_meta=track_meta)
 
@@ -81,6 +81,7 @@ def main():
         CHUNK = 50000
         tmpdir = tempfile.mkdtemp()
         part_paths = []
+        meta_part_paths = []
 
         for ci in range(0, len(all_users), CHUNK):
             chunk = all_users[ci:ci + CHUNK]
@@ -89,13 +90,29 @@ def main():
                 part_df = pl.DataFrame({
                     "customer_id": pl.Series(list(cands_chunk.keys()), dtype=pl.Int32),
                     "article_ids": list(cands_chunk.values()),
-                })
+                }).sort("customer_id")
                 part_path = os.path.join(tmpdir, f"part_{ci//CHUNK:05d}.parquet")
                 part_df.write_parquet(part_path)
                 part_paths.append(part_path)
+            # 逐 chunk 提取 meta (LRU cache 容量=50K, 刚好覆盖一个 chunk)
+            chunk_meta = fusion.get_all_recall_meta(chunk)
+            if chunk_meta:
+                meta_rows = []
+                for uid, items in chunk_meta.items():
+                    for aid, info in items.items():
+                        meta_rows.append((int(uid), int(aid),
+                                         str(info["channel"]), int(info["rank"])))
+                meta_df = pl.DataFrame(meta_rows, schema={
+                    "customer_id": pl.Int32, "article_id": pl.Int32,
+                    "channel": pl.Utf8, "rank": pl.Int32,
+                }, orient="row").sort(["customer_id", "article_id"])
+                meta_part_path = os.path.join(tmpdir, f"meta_{ci//CHUNK:05d}.parquet")
+                meta_df.write_parquet(meta_part_path)
+                meta_part_paths.append(meta_part_path)
+                del meta_rows, meta_df
             if (ci // max(1, CHUNK)) % 10 == 0:
                 print(f"  chunk {ci//CHUNK + 1}: {len(chunk)} users → {len(cands_chunk)} recalled")
-            del cands_chunk, chunk; gc.collect()
+            del cands_chunk, chunk, chunk_meta; gc.collect()
 
         if part_paths:
             pl.scan_parquet(part_paths).sink_parquet(
@@ -103,8 +120,13 @@ def main():
         else:
             pl.DataFrame(schema={"customer_id": pl.Int32, "article_ids": pl.List(pl.Int32)}
                          ).write_parquet(os.path.join(rec_cache_dir, "recall_cands.parquet"))
-        pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32, "channel": pl.Utf8, "rank": pl.Int32}
-                     ).write_parquet(os.path.join(rec_cache_dir, "recall_meta.parquet"))
+        if meta_part_paths:
+            pl.scan_parquet(meta_part_paths).sink_parquet(
+                os.path.join(rec_cache_dir, "recall_meta.parquet"), compression="zstd")
+        else:
+            pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32,
+                                 "channel": pl.Utf8, "rank": pl.Int32}
+                         ).write_parquet(os.path.join(rec_cache_dir, "recall_meta.parquet"))
         shutil.rmtree(tmpdir, ignore_errors=True)
     else:
         cands = fusion.recall_many(all_users, limit=RECALL_CANDIDATE_LIMIT)
