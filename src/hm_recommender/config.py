@@ -110,8 +110,18 @@ MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")
 # 缓存目录（与原始数据隔离，放在 output/ 下）
 
 def get_cache_dirs(full: bool = False):
-    """返回所有缓存路径。full=True → output/cache_full/, full=False → output/cache/"""
-    root = str(pathlib.Path(OUTPUT_DIR) / ("cache_full" if full else "cache"))
+    """返回所有缓存路径。full=True → output/cache_full/, full=False → output/cache/
+
+    HM_CV_CUTOFF_DAYS 环境变量不为空时 → output/cache_cv/cutoff_{N}d/
+    用于 CV 滑动窗口离线缓存隔离。
+    """
+    cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
+    if cv_cutoff is not None:
+        root = str(pathlib.Path(OUTPUT_DIR) / f"cache_cv/cutoff_{cv_cutoff}d")
+    elif full:
+        root = str(pathlib.Path(OUTPUT_DIR) / "cache_full")
+    else:
+        root = str(pathlib.Path(OUTPUT_DIR) / "cache")
     return {
         "cache_dir": root,
         "feat_store_dir": str(pathlib.Path(root) / "features"),

@@ -242,6 +242,9 @@ def main():
         transactions = convert_customer_ids(transactions, str_to_int)
         max_date = transactions["t_dat"].max()
         from datetime import timedelta
+        _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
+        if _cv_cutoff is not None:
+            max_date = max_date - timedelta(days=int(_cv_cutoff))
         valid_start = max_date - timedelta(days=7)
         train_tx = transactions.filter(pl.col("t_dat") < valid_start)
 

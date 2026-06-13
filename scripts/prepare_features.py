@@ -52,6 +52,10 @@ def main():
 
     max_date = transactions["t_dat"].max()
     from datetime import timedelta
+    # HM_CV_CUTOFF_DAYS: CV 滑动窗口 max_date 前移
+    _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
+    if _cv_cutoff is not None:
+        max_date = max_date - timedelta(days=int(_cv_cutoff))
     valid_start = max_date - timedelta(days=7)
     history = transactions.filter(pl.col("t_dat") < valid_start)
 

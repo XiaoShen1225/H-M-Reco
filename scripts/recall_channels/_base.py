@@ -33,6 +33,14 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
 
+    max_date = transactions["t_dat"].max()
+    from datetime import timedelta
+
+    # HM_CV_CUTOFF_DAYS 环境变量: 将 max_date 前移 N 天，用于 CV 滑动窗口
+    _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
+    if _cv_cutoff is not None:
+        max_date = max_date - timedelta(days=int(_cv_cutoff))
+
     if full:
         # 生产模式: 全量数据构建通道, 全量用户召回
         tc = TransactionCleaner().fit(transactions)
@@ -45,8 +53,6 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
             gt_users = sorted(random.sample(gt_users, n_users))
     else:
         # 评估模式: history/valid 时间切分
-        max_date = transactions["t_dat"].max()
-        from datetime import timedelta
         valid_start = max_date - timedelta(days=7)
         history = transactions.filter(pl.col("t_dat") < valid_start)
 
