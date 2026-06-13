@@ -5,7 +5,6 @@ BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(BASE, "src"))
 
 import polars as pl
-from datetime import timedelta
 from hm_recommender.data.loader import load_data, build_user_id_mapping, convert_customer_ids
 from hm_recommender.data import TransactionCleaner
 from hm_recommender.recall.user_index import UserIndex
@@ -21,9 +20,10 @@ def _cache_paths(full=False):
 def prepare_data(sample_frac=None, n_users=None, full=False):
     """加载数据 → 清洗 → customer_id Utf8→Int32 → 返回全部必要对象
 
-    history 始终排除最后 7 天（防止 GT 泄漏到召回通道）。
-    full=False: target users = 验证期买家
-    full=True:  target users = 全部 customers
+    full=False (评估模式): history = 最后 7 天前, target users = 验证周有购买的用户
+    full=True  (生产模式): history = 全部 transactions, target users = 全部 customers
+
+    customer_id 在加载后立即转为 Int32，映射表保存到 channel_cache_dir。
     """
     articles, customers, transactions = load_data(sample_frac=sample_frac)
 
@@ -33,25 +33,27 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
 
-    # 通道构建 MUST 只用历史期数据（排除最后 7 天），无论 eval/full
-    # full 与 eval 的区别仅在预测用户范围：全量 customers vs 验证期买家
-    max_date = transactions["t_dat"].max()
-    valid_start = max_date - timedelta(days=7)
-    history = transactions.filter(pl.col("t_dat") < valid_start)
-
-    tc = TransactionCleaner().fit(history)
-    history_clean = tc.transform(history, filter_price=False)
-    user_idx = UserIndex(history_clean)
-
     if full:
-        # 全量用户召回
+        # 生产模式: 全量数据构建通道, 全量用户召回
+        tc = TransactionCleaner().fit(transactions)
+        history_clean = tc.transform(transactions, filter_price=False)
+        user_idx = UserIndex(history_clean)
         gt_users = sorted(customers["customer_id"].unique().to_list())
         import random
         random.seed(RANDOM_SEED)
         if n_users and n_users < len(gt_users):
             gt_users = sorted(random.sample(gt_users, n_users))
     else:
-        # 验证期买家
+        # 评估模式: history/valid 时间切分
+        max_date = transactions["t_dat"].max()
+        from datetime import timedelta
+        valid_start = max_date - timedelta(days=7)
+        history = transactions.filter(pl.col("t_dat") < valid_start)
+
+        tc = TransactionCleaner().fit(history)
+        history_clean = tc.transform(history, filter_price=False)
+        user_idx = UserIndex(history_clean)
+
         valid_txn = transactions.filter(
             (pl.col("t_dat") >= valid_start) & (pl.col("t_dat") <= max_date)
         )
