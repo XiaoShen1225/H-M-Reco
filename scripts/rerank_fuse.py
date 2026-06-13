@@ -392,8 +392,27 @@ meta_part_paths = []
 k_rrf = 60
 limit = RECALL_CANDIDATE_LIMIT
 
+# ── 冷启动兜底: 时间衰减 trending (half-life=7天) ──
+t_gp = time.time()
+from hm_recommender.data.loader import load_data
+_, _, full_tx = load_data()
+max_date = full_tx["t_dat"].max()
+lam = __import__("numpy").log(2) / 7
+global_pop = (
+    full_tx
+    .with_columns(
+        ((max_date - pl.col("t_dat")).dt.total_days().cast(pl.Float32) * (-lam)).exp().alias("w"))
+    .group_by("article_id").agg(pl.col("w").sum().alias("score"))
+    .sort("score", descending=True).head(limit)["article_id"].to_list()
+)
+global_pop = [int(a) for a in global_pop]
+del full_tx
+print(f"  全局热门兜底: {len(global_pop)} items ({time.time()-t_gp:.1f}s)")
+
 for ci in range(n_chunks):
     t_c = time.time()
+    chunk_users = all_users[ci * CHUNK_USERS: (ci + 1) * CHUNK_USERS]
+
     # 收集所有通道在此 chunk 的 part → Polars DataFrame
     dfs = []
     for ch in models:
@@ -409,49 +428,62 @@ for ci in range(n_chunks):
             ])
             dfs.append(df_ch)
 
-    if not dfs:
-        continue
-    df = pl.concat(dfs)
-    del dfs
-
-    # 按 user_id 分区 group_by（4 分区，避免单次 120M 行 group_by 卡死）
-    uids_chunk = df["user_id"].unique().sort()
-    if uids_chunk.len() == 0:
-        del df; continue
-    u_min, u_max = uids_chunk.min(), uids_chunk.max()
-    N_PARTS = 4
-    part_size = max(1, (u_max - u_min + 1) // N_PARTS)
-    agg_parts = []
-    for p in range(N_PARTS):
-        p_min = u_min + p * part_size
-        p_max = p_min + part_size - 1 if p < N_PARTS - 1 else u_max
-        part = df.filter((pl.col("user_id") >= p_min) & (pl.col("user_id") <= p_max))
-        if part.height == 0:
-            continue
-        agg = part.group_by(["user_id", "article_id"]).agg([
-            pl.col("rrf_score").sum(),
-            pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
-            pl.col("rank").min().alias("best_ch_rank"),
-        ])
-        agg_parts.append(agg)
-    del df
-
-    if not agg_parts:
-        continue
-    agg_df = pl.concat(agg_parts).sort(["user_id", "rrf_score"], descending=[False, True])
-    del agg_parts
-    top_df = agg_df.group_by("user_id").head(limit)
-    del agg_df
-
-    # 收集 cands + meta
+    # RRF 融合 (有通道数据时)
     cands_chunk = {}
     meta_rows = []
-    for row in top_df.iter_rows(named=True):
-        uid = int(row["user_id"])
-        aid = int(row["article_id"])
-        cands_chunk.setdefault(uid, []).append(aid)
-        meta_rows.append((uid, aid, str(row["best_ch"]), int(row["best_ch_rank"])))
-    del top_df
+
+    if dfs:
+        df = pl.concat(dfs)
+        del dfs
+
+        # 按 user_id 分区 group_by（4 分区，避免单次 120M 行 group_by 卡死）
+        uids_chunk = df["user_id"].unique().sort()
+        if uids_chunk.len() > 0:
+            u_min, u_max = uids_chunk.min(), uids_chunk.max()
+            N_PARTS = 4
+            part_size = max(1, (u_max - u_min + 1) // N_PARTS)
+            agg_parts = []
+            for p in range(N_PARTS):
+                p_min = u_min + p * part_size
+                p_max = p_min + part_size - 1 if p < N_PARTS - 1 else u_max
+                part = df.filter((pl.col("user_id") >= p_min) & (pl.col("user_id") <= p_max))
+                if part.height == 0:
+                    continue
+                agg = part.group_by(["user_id", "article_id"]).agg([
+                    pl.col("rrf_score").sum(),
+                    pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
+                    pl.col("rank").min().alias("best_ch_rank"),
+                ])
+                agg_parts.append(agg)
+            del df
+
+            if agg_parts:
+                agg_df = pl.concat(agg_parts).sort(["user_id", "rrf_score"], descending=[False, True])
+                del agg_parts
+                top_df = agg_df.group_by("user_id").head(limit)
+                del agg_df
+
+                for row in top_df.iter_rows(named=True):
+                    uid = int(row["user_id"])
+                    aid = int(row["article_id"])
+                    cands_chunk.setdefault(uid, []).append(aid)
+                    meta_rows.append((uid, aid, str(row["best_ch"]), int(row["best_ch_rank"])))
+                del top_df
+
+    # 冷启动补全: 不满 300 的用户用全局热门填充
+    backfill_users = 0
+    for uid in chunk_users:
+        existing = cands_chunk.get(uid, [])
+        if len(existing) < limit:
+            existing_set = set(existing)
+            for aid in global_pop:
+                if aid not in existing_set:
+                    existing.append(aid)
+                    existing_set.add(aid)
+                    meta_rows.append((uid, aid, "backfill", RECALL_CANDIDATE_LIMIT))
+                    if len(existing) >= limit:
+                        break
+            backfill_users += 1
 
     # 写 cands part
     if cands_chunk:
@@ -472,8 +504,9 @@ for ci in range(n_chunks):
         meta_part_paths.append(meta_part_path)
 
     if (ci + 1) % 5 == 0 or ci == n_chunks - 1:
+        bf = f", backfill {backfill_users}" if backfill_users else ""
         print(f"  chunk {ci+1}/{n_chunks} ({len(cands_chunk)} users, "
-              f"{len(meta_rows):,} meta) {time.time()-t_c:.0f}s", flush=True)
+              f"{len(meta_rows):,} meta{bf}) {time.time()-t_c:.0f}s", flush=True)
 
     del cands_chunk, meta_rows; gc.collect()
 

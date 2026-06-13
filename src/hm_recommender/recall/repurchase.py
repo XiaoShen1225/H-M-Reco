@@ -29,9 +29,6 @@ class RepurchaseRecall(AbstractRecallChannel):
             self._uid_map = user_index.uid_map
         else:
             self._uid_map = {}
-        # 冷启动 fallback: 全局热门
-        pop_counts = history["article_id"].value_counts()
-        self._global_pop = [int(a) for a in pop_counts.head(300)["article_id"].to_list()]
         self._build(history, user_index)
 
     def _build(self, history, user_index=None):
@@ -75,8 +72,10 @@ class RepurchaseRecall(AbstractRecallChannel):
     def recall_one(self, user_id: str, k: int = 30) -> list[int]:
         int_uid = self._uid_map.get(int(user_id))
         if int_uid is None:
-            return self._global_pop[:k]
-        arr = self._user_items[int_uid]
+            return []
+        arr = self._user_items.get(int_uid)
+        if arr is None:
+            return []
         return arr[:k].tolist()
 
     def recall_many(self, user_ids: list, k: int = 30) -> dict[str, list[int]]:

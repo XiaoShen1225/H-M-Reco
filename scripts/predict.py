@@ -145,14 +145,16 @@ def main():
             return {}
 
         def fuse_channel_results(self, channel_results, user_ids):
-            chunk_set = set(int(u) for u in user_ids)
+            uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
             filtered = self._cands_lazy.filter(
-                pl.col("customer_id").is_in(chunk_set)
+                (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
             ).collect()
+            chunk_set = set(int(u) for u in user_ids)
             result = {}
             for row in filtered.iter_rows(named=True):
                 uid = int(row["customer_id"])
-                result[uid] = [int(a) for a in row["article_ids"]]
+                if uid in chunk_set:
+                    result[uid] = [int(a) for a in row["article_ids"]]
             for uid in user_ids:
                 uid_int = int(uid)
                 if uid_int not in result:
@@ -162,17 +164,19 @@ def main():
         def get_all_recall_meta(self, user_ids):
             if self._meta_lazy is None:
                 return {}
-            chunk_set = set(int(u) for u in user_ids)
+            uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
             filtered = self._meta_lazy.filter(
-                pl.col("customer_id").is_in(chunk_set)
+                (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
             ).collect()
+            chunk_set = set(int(u) for u in user_ids)
             result = {}
             for row in filtered.iter_rows(named=True):
                 uid = int(row["customer_id"])
-                aid = int(row["article_id"])
-                result.setdefault(uid, {})[aid] = {
-                    "channel": row["channel"], "rank": int(row["rank"]),
-                }
+                if uid in chunk_set:
+                    aid = int(row["article_id"])
+                    result.setdefault(uid, {})[aid] = {
+                        "channel": row["channel"], "rank": int(row["rank"]),
+                    }
             return result
 
     fusion = PrecomputedFusion(cands_path, meta_path, item_pop=global_trending)
@@ -250,12 +254,9 @@ def main():
         # 全量提交: 使用 customers 表确保覆盖所有用户（含无购买记录的冷启动用户）
         print("  获取全量用户列表...", flush=True)
         # numpy 数组避免 1.37M Python int 对象的内存碎片
-        all_users_arr = customers["customer_id"].unique().to_numpy()
-        print(f"  → {len(all_users_arr):,} 用户, shuffle...", flush=True)
-        rng = np.random.RandomState(RANDOM_SEED)
-        rng.shuffle(all_users_arr)
-        all_users = all_users_arr.tolist()
-        del all_users_arr
+        # 保持 customer_id 升序，确保范围过滤 predicate pushdown 有效 (R116)
+        all_users = sorted(int(u) for u in customers["customer_id"].unique().to_list())
+        print(f"  → {len(all_users):,} 用户", flush=True)
         print(f"全量用户: {len(all_users):,}", flush=True)
 
         # ── 恢复模式: 跳过已完成用户 ──
