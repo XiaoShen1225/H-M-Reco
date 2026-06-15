@@ -14,6 +14,18 @@
 > **原因**：Utf8→Int32 是解决 OOM 的根本方案。混合使用 → join key 不匹配 → 静默丢失数据。
 > **检测**：`grep -rn "str(uid)\|str(u)\|customer_id.*Utf8" src/hm_recommender/` 审查是否有字符串回退。
 
+## P0 — 违反导致指标虚高（过拟合）
+
+> **R207** — 训练验证 MUST 时序切分
+> **规则**：LightGBM 训练的 train/valid split MUST 按时序切分：验证周前 75% 天数 → 训练标签，后 25% → 验证标签。**禁止随机切分**（`np.random.shuffle(all_uids)`）和纯用户级切分。
+> **原因**：随机切分导致训练/验证标签来自相同的时间窗口 → early stopping 选出过拟合模型 → 本地 MAP@12 虚高 → Kaggle 腰斩。时序隔离验证模拟"预测未来"场景，与 Kaggle 评估一致。
+> **检测**：审查 `train.py` 和 `pipeline.py` 中的验证切分逻辑，确认标签按时序隔离（前 5 天/后 2 天），而非随机 or 按用户分组。
+
+> **R208** — predict/train MUST 偏移 GT 窗口以兼容 CV 缓存
+> **规则**：当 `HM_CV_CUTOFF_DAYS` 环境变量不为空时，`predict.py` 和 `train.py` MUST 同步偏移 GT 窗口（`max_date - cutoff_days`），与 `get_cache_dirs()` 的 CV 缓存时间切分对齐。仅 `harness.py` 和 `run_cv.py` 已正确处理窗口偏移。
+> **原因**：不偏移导致：召回候选 + 特征从 CV 缓存读取（预测周 T−1），但 GT 从实际最后 7 天计算（周 T）→ 完全错位 → MAP 虚假低至 0.006。已两次误用，浪费数小时诊断时间。
+> **检测**：审查 `predict.py` 和 `train.py` 中的 `max_date = transactions["t_dat"].max()` 之后是否有 `if cutoff > 0: max_date = max_date - timedelta(days=cutoff)`。
+
 ## P1 — 违反导致质量问题或技术债务
 
 > **R202** — 特征工程同步规则

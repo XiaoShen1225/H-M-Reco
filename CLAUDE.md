@@ -22,7 +22,8 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/fusion.py --full` | 生产全量融合（范围过滤 + 4 分区 group_by） |
 | `python scripts/rerank_fuse.py` | 重排融合一体化（推荐，替代 apply_reranker + fusion） |
 | `python scripts/prepare_features.py` | 重建 Feature Store |
-| `python scripts/train.py` | 训练 LightGBM 排序模型 |
+| `python scripts/train.py` | 时序隔离训练 LightGBM（验证周前 5 天→训练，后 2 天→验证） |
+| `python scripts/train.py --cv` | 五折时间交叉验证 |
 | `python scripts/predict.py` | 全量 75K 评估 MAP@12 |
 | `python scripts/predict.py -n 5000 -r 5` | 5K×5 轮采样评估 |
 | `python scripts/predict.py --full` | Kaggle Submission |
@@ -30,6 +31,10 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/eval_channels.py --fusion-only` | 仅融合 Recall@300 |
 | `python scripts/sort_channels.py --full` | 对 8 个原始通道 parquet 按 user_id 排序 |
 | `python scripts/sort_reranked.py` | 对 _reranked.parquet 按 user_id 排序 |
+| `python scripts/permutation_importance.py -n 3000` | Permutation Importance 特征审计 |
+| `python scripts/run_cv.py` | 完整 CV：时间隔离召回+特征+训练+评估 |
+| `python scripts/run_cv.py -w 14,0 --skip-build` | CV 仅评估 (复用已有缓存) |
+| `python scripts/eval_cv.py -w 7 -n 5000` | CV 窗口评估 (加载已有模型, GT 窗口正确偏移) |
 
 ## 规范路由（★）
 
@@ -52,7 +57,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 | 全部客户 | ~1,371,980 | customers 表所有用户 |
 | 验证期买家 | ~75,481 | 数据最后 7 天有购买的用户 |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
-| MAP@12 当前最佳 | ~0.0380 | v6 参数 (nl=127, md=100, NEG=30), best_iteration ~700+ |
+| MAP@12 当前最佳 | ~0.0380 | 旧参数 (nl=127, lr=0.05, 随机验证切分, 已过拟合) |
 | Recall@300 | ~28% | 8 通道融合在全体验证期买家上的召回 |
 
 **关键边界**：MAP@12 只在验证期买家上计算。非验证期买家**无法评估 MAP**。
@@ -61,7 +66,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 
 - **R001-R005 (数据完整性)**：双缓存隔离，eval 禁 full=True，cache_full 白名单，通道变更后 MUST 重建缓存，recall_meta.parquet MUST 含真实通道来源 → `docs/rules/data-integrity.md`
 - **R101-R117 (性能)**：峰值 ≤12GB, chunk_users=15000, 全链路 Int32, 禁止 streaming=True/大列 to_list/全量 join 后分批/dict 存 137 万用户/list-of-tuples 构建 DF/累积 chunk/iter_rows 转全量 dict/list.eval cast, Parquet MUST 按查询键排序 (R115), 融合范围过滤替代 is_in (R116), RRF 禁止单次 group_by 100M+ 行 (R117) → `docs/rules/performance.md`
-- **R201, R205-R206 (编码模式)**：通道定义唯一来源 `experiment.py`, 实验结果 MUST 留档 `docs/RESULTS.md`, user_id 全管线 Int32 → `docs/rules/code-patterns.md`
+- **R201, R205-R208 (编码模式)**：通道定义唯一来源 `experiment.py`, 实验结果 MUST 留档 `docs/RESULTS.md`, user_id 全管线 Int32, 训练验证 MUST 时序切分（禁止随机切分，验证周前 5 天→训练，后 2 天→验证）, predict/train MUST 偏移 GT 窗口兼容 CV 缓存 → `docs/rules/code-patterns.md`
 
 ## 验证门禁
 

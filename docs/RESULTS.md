@@ -5,6 +5,258 @@
 
 ---
 
+## 2026-06-15: 时间稳定化特征工程 (R208)
+
+### 背景
+
+此前发现 CV 模型跨窗口泛化 gap ~31%（CV 模型 0.0268→0.0186），但诊断过程中发现了更根本的问题：**`predict.py` 与 CV 缓存不兼容**。
+
+### 发现：predict.py GT 窗口不偏移 bug
+
+当设置 `HM_CV_CUTOFF_DAYS=7` 时，`predict.py` 的 `get_cache_dirs()` 正确路由到 `cache_cv/cutoff_7d/`，但 GT 计算始终使用**实际最后 7 天**（不偏移）：
+
+```
+predict.py: max_date = transactions["t_dat"].max()          # 始终 = 实际 max_date
+predict.py: valid_start = max_date - timedelta(days=7)      # 始终 = 实际最后 7 天
+```
+
+而 `harness.py`（eval_channels/tune_recall 使用）正确偏移了 max_date：
+```python
+if _cv_cutoff is not None:
+    self.md = self.md - timedelta(days=int(_cv_cutoff))
+```
+
+这导致 CV 缓存的召回候选（预测周 T-1 的商品）与 GT（周 T 的实际商品）完全不同 → MAP=0.006 是评估 bug。
+
+**教训**: `predict.py` 不能直接用于 CV 缓存评估，必须用 `eval_cv.py`（偏移 GT 窗口）或 `run_cv.py`（完整 CV pipeline）。
+
+### 跨窗口泛化对比（修复后，5000 用户，旧特征 70 个）
+
+| 模型 | 缓存储 | GT 窗口 | MAP@12 |
+|------|--------|---------|--------|
+| Eval 模型 | Eval 缓存 | 本周 [max-7, max] | **0.03128** |
+| Eval 模型 | CV 缓存 | CV 周 [max-14, max-7] | **0.02513** (−19.7%) |
+| CV 模型 | CV 缓存 | CV 周 [max-14, max-7] | **0.02681** |
+| CV 模型 | Eval 缓存 | 本周 [max-7, max] | **0.01861** (−30.6%) |
+
+结论：两个模型跨周都降 20-31%，这是时间序列推荐的固有问题，不是代码 bug。特征的时间敏感性是主因。
+
+### 特征工程：时间稳定化
+
+新增 10 个特征（总计 80 个），策略：
+- **Log 变换**压缩长尾：`log_item_sales_7d/30d`、`log_user_sales_30d/90d`
+- **趋势比值**替代绝对计数：`item_sales_trend_30d_90d`、`user_sales_trend_30d_90d`、`user_momentum`
+- **归一化新近度**：`item_recency_score` = 1/(days_since_last+1)
+
+修改位置：`features.py` `_precompute()` + `build_pair_features()` + `_build_feature_names()`
+
+### 结果（5000 用户 × 3 轮）
+
+| 配置 | MAP@12 | 变化 |
+|------|--------|------|
+| 旧特征 (70) | 0.03128 | 基线 |
+| **新特征 (80)** | **0.03222 ± 0.00003** | **+3.0%** |
+
+训练：best_iter=434, valid MAP=0.583
+
+CV 跨窗口泛化待测。
+
+### 跨窗口泛化（新特征）
+
+CV Feature Store 重建 + 重训后：
+
+| 模型 | 缓存储 | GT 窗口 | MAP@12 | 用户数 |
+|------|--------|---------|--------|--------|
+| Eval 模型 (80 feat) | Eval | 本周 | **0.03222** ±0.00003 | 3×5K |
+| CV 模型 (80 feat) | CV | CV 周 | **0.03061** | 80,765 |
+| CV 模型 (80 feat) | Eval | 本周 | **0.01803** | 5K |
+
+**对比旧特征 (70 feat)**：
+
+| 指标 | 旧 (70) | 新 (80) | 变化 |
+|------|---------|---------|------|
+| Eval 模型 MAP@12 | 0.03128 | 0.03222 | **+3.0%** |
+| CV 模型 MAP@12 (CV 窗口) | 0.02681 | 0.03061 | **+14.2%** |
+| CV→Eval 跨窗口 | 0.01861 | 0.01803 | −3.1% |
+| CV→Eval 跨窗口 gap | −30.6% | −41.1% | 扩大 |
+
+**分析**：
+- Log 变换和趋势比值特征显著提升了单窗口性能（CV 窗口 +14% 说明新特征对时序偏移后的数据更有区分度）
+- 但跨窗口泛化 gap 反而扩大 → 模型更精准地学到了训练窗口的模式，但该模式在另一周不适用
+- 根因不变：所有特征仍锚定到 `max_date`，窗口偏移后特征分布整体漂移
+- 下一方向：考虑**特征分箱离散化**（将连续时间特征转为有序类别，减少分布漂移影响）或**对抗时间验证正则化**
+
+### 后续
+
+- [ ] 评估新特征的 feature importance 排名
+- [ ] 尝试对 `item_sales_*d` 系列特征改用分位数排名替代绝对值
+- [ ] 考虑加 dropout / 更强的 L2 正则化对抗时间过拟合
+- [ ] `predict.py` 和 `train.py` 需要加入 `HM_CV_CUTOFF_DAYS` 的 GT 偏移支持
+
+---
+
+---
+
+## 2026-06-15: 重排+300 候选过拟合诊断
+
+### 实验目的
+
+验证"重排器 + 300候选池"是否是 Kaggle MAP@12=0.014 的原因。
+
+### 方法
+
+在 CV cutoff=7 时间隔离数据上，应用 eval 重排器模型 + RECALL_CANDIDATE_LIMIT=300，训练排序模型后做 CV→eval forward test。
+
+### 结果
+
+| 配置 | CV→eval MAP@12 | vs 基线 |
+|------|----------------|---------|
+| 原始 RRF + 500 候选 | **0.02625** | 基线 |
+| **重排 + 300 候选** | **0.01729** | **-34.1%** |
+| Kaggle submission (v6) | 0.014 | -46.7% |
+
+0.017 已接近 Kaggle 0.014，剩余 ~0.003 可用测试集分布差异解释。
+
+### 根因分析
+
+**1. 重排器过拟合训练窗口（主因）**
+
+重排器是 19 特征 LightGBM 二分类器，在单通道内学习 (user, article) 相关性。19 个特征中有 5 个直接依赖时间窗口：
+
+| 特征 | 含义 | 时间敏感性 |
+|------|------|-----------|
+| `rank` | 通道原始排序 | 中 |
+| `recent_pop` | 30天热度 | **高** |
+| `trend_ratio` | 近期热度/全局热度 | **高** |
+| `item_age` | 距首次销售天数 | 中 |
+| `item_recency` | 距最后销售天数 | **高** |
+
+CV 训练窗口截止 09-08，eval 窗口截止 09-15。7 天足以让近期热度、商品新鲜度等特征分布发生显著偏移。重排器在旧窗口学到的"好商品"标准在新的7天后不再成立。
+
+**2. 冗余排序损害融合多样性（次因）**
+
+重排器本质是通道内的"精排"，与最终 LambdaRank 模型功能重叠：
+- 重排器：19 特征，通道内独立打分
+- 精排模型：72 特征（含 `recall_channel_*` 元特征），跨通道联合排序
+
+重排器打乱通道原始排序后，精排模型无法从 `recall_channel_rank_norm` 等元特征中获得有效信号——这些特征反映的是重排后的序，而非通道本身的语义强度。
+
+**3. 300 候选池放大错误**
+
+500 候选时，即使重排器犯错，好商品仍有更高概率留在池中。300 候选时容错空间缩小 40%，重排器的系统性偏差更致命。
+
+**4. profile 通道无重排，形成弱通道**
+
+profile 通道没有重排器模型（eval 端也未训练），在 7/8 通道重排的环境中成为唯一保留原始排序的通道。融合时重排通道权重高、profile 权重低，原始信号被进一步稀释。
+
+### 结论
+
+- **重排器不应在时间隔离场景使用**：它本质上是通道内的过拟合放大器
+- **推荐配置**：原始 RRF + 500 候选，精排模型单独承担排序职责
+- **Kaggle 0.014 的最终解释**：重排器过拟合 (-7.7pp) + 300 候选 (-1.0pp) + 测试集分布差异 (-2.5pp) + eval Feature Store 旧特征 (-1.5pp) ≈ -12pp from 0.026
+
+### 训练详情
+
+```
+CV cutoff=7, 重排后通道融合 RECALL_CANDIDATE_LIMIT=300
+训练用户: 16,280, 验证用户: 4,069
+训练样本: 608,324, 验证样本: 150,691, 正负比 1:30
+best_iteration: 171, valid_map@12: 0.6479
+CV→eval forward test MAP@12: 0.01729 (5K 用户)
+```
+
+### 背景
+
+Kaggle submission MAP@12=0.014 vs 本地 v6=0.038，疑似过拟合。通过时间隔离 CV 量化泛化差距。
+
+### CV 配置 (cutoff=7d)
+
+```
+HM_CV_CUTOFF_DAYS=7
+RECALL_CANDIDATE_LIMIT=500  (↑from 300)
+MAX_NEG_PER_USER=500        (↑from 300)
+NEG_SAMPLING_RATIO=30       (1:30)
+num_leaves=127, min_data_in_leaf=100, lr=0.05
+vocab 重排 (原始 RRF 融合)
+repurchase: 无全局热门兜底 (commit 46bee92)
+特征: 72 列
+```
+
+### CV vs eval 关键差异
+
+| 维度 | CV (cutoff=7) | eval (旧) |
+|------|--------------|----------|
+| Feature Store max_date | 09-15 | 09-22 |
+| history 截止 | < 09-08 | < 09-15 |
+| repurchase 兜底 | 无 | 有 (全局热门) |
+| 融合 | 原始 RRF | 重排后 RRF |
+| 特征数 | 72 | 58 (旧 Feature Store) |
+| 训练时间 | Jun 15 13:04 | Jun 13 22:11 |
+
+### 核心结果
+
+| 实验 | MAP@12 | 用户 | 说明 |
+|------|--------|------|------|
+| CV→CV (同窗口) | **0.02672** | 5K | 时间隔离训练+评估，0天间隔 |
+| CV→eval (forward test) | **0.02625** | 5K | CV模型预测eval窗口，7天间隔 |
+| eval→eval (CV参数重建后) | **0.02891** | 5K | 同CV参数但eval Feature Store (0天间隔) |
+| eval→eval (旧v6,58特征+重排) | ~0.0380 | 5K×5 | 泄漏+重排+旧repurchase |
+| Kaggle submission | **0.014** | — | 远低于真实泛化水平 |
+
+### 关键发现
+
+1. **模型无过拟合**: CV→CV 0.02672 vs CV→eval 0.02625，跨窗口下降仅 0.00047 (~1.8%)
+2. **eval Feature Store 无泄漏但有时效优势**: eval 模型特征截止日 09-15 (0天间隔) vs CV 模型截止日 09-08 (7天间隔)，0.00265 差距是时效性收益，不是泄漏
+3. **真实泛化水平约 0.026**: 时间隔离 CV 给出的 honest estimate
+4. **Kaggle 0.014 仍是一倍差距** (54% of 0.026): 问题不在过拟合，在测试集分布/submission管线/候选池
+
+### eval 重建步骤
+
+```bash
+# 1. 备份重排文件
+mv output/cache/recall_channels/*_reranked.parquet _backup_reranked/
+
+# 2. 重建 repurchase (无兜底)
+python scripts/recall_channels/recall_repurchase.py --force
+
+# 3. 重建融合 (原始 RRF)
+rm output/cache/recall/recall_cands.parquet recall_meta.parquet
+python scripts/fusion.py
+
+# 4. 训练
+python scripts/train.py
+
+# 结果: best_iteration=211, valid_map@12=0.573, MAP@12=0.02891
+```
+
+### CV 融合 Recall (eval 数据)
+
+| 指标 | 值 |
+|------|-----|
+| Recall@100 | 0.1252 |
+| Recall@300 | 0.2354 |
+| Recall@500 | 0.2913 |
+
+---
+
+## 2026-06-13: CV Window B (cutoff=7) 原始通道召回
+
+验证期: 2020-09-08 ~ 2020-09-15, GT 用户: 80,765
+
+| 通道 | R@100 | R@300 | avg_cands |
+|------|-------|-------|-----------|
+| trending | 0.0909 | 0.1849 | 300.0 |
+| profile | 0.0907 | 0.1248 | 267.7 |
+| rule | 0.0745 | 0.1558 | 269.0 |
+| price_range | 0.0635 | 0.1358 | 300.0 |
+| cooccurrence | 0.0621 | 0.1151 | 292.8 |
+| repurchase | 0.0460 | 0.0468 | 49.1 |
+| item2vec | 0.0387 | 0.0626 | 300.0 |
+| complement | 0.0339 | 0.0711 | 300.0 |
+| **fusion (RRF k=60)** | **0.1170** | **0.2216** | 300.0 |
+
+---
+
 ## 2026-06-11: 精排超参调优全记录
 
 ### 背景

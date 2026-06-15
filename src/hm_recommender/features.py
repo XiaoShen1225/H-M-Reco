@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 from sklearn.base import BaseEstimator, TransformerMixin
 from .utils import get_logger
-from .config import DROPPED_FEATURES
+from .config import DROPPED_FEATURES, RECALL_CANDIDATE_LIMIT
 
 logger = get_logger(__name__)
 
@@ -81,6 +81,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             if visual_sim_service is not None and user_index is not None else []
         # Feature Store: Parquet 文件路径（大型用户级表）
         self._fs_paths = {}
+        # 展平品类表（默认 None，from_cache 或 _precompute 后设置）
+        self._user_cat_flat_dir = None
+        self._user_cat_flat_df = None
+        self._user_cat_flat_all = None
 
         if articles is not None and history is not None:
             self._precompute()
@@ -253,6 +257,27 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._item_stats = self._item_stats.with_columns(
             (pl.col("item_days_since_first_sale") <= 90).cast(pl.Int8).alias("item_is_new_arrival"),
         )
+
+        # ── 时间稳定化特征 (R208: 降低跨窗口分布偏移) ──
+        # Log 变换压缩长尾，趋势比值替代绝对计数，归一化新近度
+        for d in [7, 30]:
+            col = f"item_sales_{d}d"
+            if col in self._item_stats.columns:
+                self._item_stats = self._item_stats.with_columns(
+                    pl.col(col).cast(pl.Float32).log1p().cast(pl.Float32).alias(f"log_{col}")
+                )
+        if "item_sales_30d" in self._item_stats.columns and "item_sales_90d" in self._item_stats.columns:
+            self._item_stats = self._item_stats.with_columns(
+                pl.when(pl.col("item_sales_90d") > 0)
+                  .then(pl.col("item_sales_30d").cast(pl.Float32) / (pl.col("item_sales_90d").cast(pl.Float32) + 1))
+                  .otherwise(0.0).cast(pl.Float32)
+                  .alias("item_sales_trend_30d_90d")
+            )
+        if "item_days_since_last" in self._item_stats.columns:
+            self._item_stats = self._item_stats.with_columns(
+                (1.0 / (pl.col("item_days_since_last").cast(pl.Float32) + 1)).cast(pl.Float32)
+                .alias("item_recency_score")
+            )
 
         # ── 类目内价格归一化 ──
         if "price" in self.articles.columns and "product_type_name" in self.articles.columns:
@@ -464,6 +489,20 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             pl.col("user_basket_size_avg").fill_null(0.0).cast(pl.Float32),
             pl.col("user_purchase_freq_trend").fill_null(1.0).cast(pl.Float32),
         ])
+        # ── 时间稳定化用户特征 (R208) ──
+        for d in [30, 90]:
+            col = f"user_sales_{d}d"
+            if col in self._user_stats.columns:
+                self._user_stats = self._user_stats.with_columns(
+                    pl.col(col).cast(pl.Float32).log1p().cast(pl.Float32).alias(f"log_{col}")
+                )
+        if "user_sales_30d" in self._user_stats.columns and "user_sales_90d" in self._user_stats.columns:
+            self._user_stats = self._user_stats.with_columns(
+                pl.when(pl.col("user_sales_90d") > 0)
+                  .then(pl.col("user_sales_30d").cast(pl.Float32) / (pl.col("user_sales_90d").cast(pl.Float32) + 1))
+                  .otherwise(0.0).cast(pl.Float32)
+                  .alias("user_sales_trend_30d_90d")
+            )
         logger.info(f"    用户侧新特征 ({_time.time()-t_new:.1f}s)")
 
         # ── 复购数据: 直接构建 DataFrame，跳过中间 dict（节省 5-8 GB）──
@@ -592,16 +631,14 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 art_cats = self.articles.select(
                     ["article_id"] + [pl.col(c).cast(pl.Utf8).alias(c) for c in self._cat_cols]
                 )
-                h_with_cats = h.select(["customer_id", "article_id"]).join(
-                    art_cats, on="article_id", how="inner"
-                )
-                # 每个用户购买过的品类集合 (list 类型)
+                # lazy join 推入查询引擎，避免 31M 行中间物化
                 agg_exprs = [pl.col(c).unique().alias(f"_user_cats_{c}") for c in self._cat_cols]
-                # 每个品类的购买次数 (用于计算 affinity)
                 for c in self._cat_cols:
                     agg_exprs.append(pl.col(c).value_counts().alias(f"_user_catcnt_{c}"))
                 self._user_cat_df = (
-                    h_with_cats.lazy().group_by("customer_id")
+                    h.lazy().select(["customer_id", "article_id"])
+                    .join(art_cats.lazy(), on="article_id", how="inner")
+                    .group_by("customer_id")
                     .agg(agg_exprs)
                     .collect(streaming=True)
                     .with_columns(pl.col("customer_id").cast(pl.Int32))
@@ -621,10 +658,9 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                         pl.col("article_id").cast(pl.Int32),
                         pl.col("product_type_name").cast(pl.Utf8),
                     ])
-                    h_type = h.select(["customer_id", "article_id"]).join(
-                        art_type, on="article_id", how="inner")
                     cat_counts_df = (
-                        h_type.lazy()
+                        h.lazy().select(["customer_id", "article_id"])
+                        .join(art_type.lazy(), on="article_id", how="inner")
                         .group_by(["customer_id", "product_type_name"])
                         .len()
                         .collect(streaming=True)
@@ -930,6 +966,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "user_item_affinity",
             "user_recency_score",
             "item_sales_trend",
+            "user_momentum",
             "user_activity_density",
             "price_tier_match",
             "item_lifetime_ratio",
@@ -1226,7 +1263,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         """核心 19 特征计算（纯 numpy，与 apply_reranker.py 对齐）"""
         feats = np.empty((n, 19), dtype=np.float32)
 
-        feats[:, 0] = rank_arr / 300.0
+        feats[:, 0] = rank_arr / float(RECALL_CANDIDATE_LIMIT)
         feats[:, 1] = 1.0 / (rank_arr + 1.0)
         feats[:, 2] = np.log1p(gpop)
         feats[:, 3] = np.log1p(rpop)
@@ -1554,6 +1591,14 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                   .then(pl.col("item_sales_7d") / (pl.col("item_sales_30d") + 1))
                   .otherwise(0.0)
                   .alias("item_sales_trend"))
+
+        # 用户购买动量: 近期 vs 中期购买趋势 (R208, 比值比绝对计数更稳定)
+        if "user_sales_7d" in pairs.columns and "user_sales_30d" in pairs.columns:
+            cross_exprs.append(
+                pl.when(pl.col("user_sales_30d") > 0)
+                  .then(pl.col("user_sales_7d") / (pl.col("user_sales_30d") + 1))
+                  .otherwise(0.0)
+                  .alias("user_momentum"))
 
         if not _has_user_feat:
             cross_exprs.append(
