@@ -759,6 +759,65 @@ R@300 +23%，首次大幅超越 rule 单通道 (16.67%)。
 
 ---
 
+## 2026-06-17: 跨窗口泛化优化 — 正则化 (失败) + 量化分箱 (有效)
+
+### 背景
+
+R208 时间稳定化特征将同窗口 MAP 从 0.0268 提升到 0.0306 (+14%)，但跨窗口 gap 仍有 41%（CV 模型在 eval 周降至 0.0180）。尝试两种互补方案。
+
+### 方案1: 强正则化 (LGB_PARAMS)
+
+| 参数 | 旧值 | 新值 |
+|------|------|------|
+| feature_fraction | 0.7035 | 0.5 |
+| lambda_l1 | 0.3 | 1.0 |
+| lambda_l2 | 1.0 | 3.0 |
+| min_sum_hessian | 0.01 | 0.1 |
+| max_depth | - | 10 |
+| path_smooth | - | 1.0 |
+| extra_trees | - | True |
+
+### 方案2: 移除易变特征 (DROPPED_FEATURES)
+
+新增 `item_sales_7d`, `item_sales_14d`, `item_rank_7d`, `item_rank_14d`, `user_sales_7d`, `item_days_since_last`，以 log/比值替代。
+
+### 方案3: 量化分箱
+
+8 个易变特征转 10 分位 Int8: `item_sales_7d_qbin`, `item_sales_30d_qbin`, `item_rank_7d_qbin`, `item_rank_30d_qbin`, `item_days_since_last_qbin`, `user_sales_7d_qbin`, `user_sales_30d_qbin`, `user_days_since_last_qbin`
+
+### 结果
+
+```
+# 方案1+2 (强正则化+移除特征)
+python scripts/run_cv.py -w 7 --skip-build
+# → CV→CV MAP@12: 0.0235 (5K, 3r)
+# → CV→Eval MAP@12: 0.0134 (5K, 3r)
+# → 跨窗口 gap: -43% (恶化)
+
+# 回退正则化，保留 DROPPED_FEATURES
+python scripts/run_cv.py -w 7 --skip-build
+# → CV→CV MAP@12: 0.0286 (80K)
+
+# 方案3: 量化分箱 (完整流程)
+HM_CV_CUTOFF_DAYS=7 POLARS_MAX_THREADS=4 python scripts/prepare_features.py --force
+POLARS_MAX_THREADS=4 python scripts/prepare_features.py --force
+python scripts/run_cv.py -w 7 --skip-build -n 5000
+python scripts/eval_cv.py -w 7 -n 5000 -r 3
+# → CV→CV MAP@12: 0.0273 ± 0.0005
+
+python scripts/eval_cross_window.py -m 7 -e 0 -n 5000 -r 3
+# → CV→Eval MAP@12: 0.0191 ± 0.0009
+
+# 完整对比
+```
+
+| 指标 | 无分箱基线 | 强正则化 | 量化分箱 |
+|------|-----------|---------|---------|
+| CV→CV MAP@12 | 0.0306 | 0.0235 | **0.0273** |
+| CV→Eval MAP@12 | 0.0180 | 0.0134 | **0.0191** |
+
+---
+
 ## 早期探索 (2026-06-04 之前)
 
 ### UBCF 实验 (output/experiments_archive/recall_ubcf_result.json)

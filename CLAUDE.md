@@ -35,6 +35,7 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/run_cv.py` | 完整 CV：时间隔离召回+特征+训练+评估 |
 | `python scripts/run_cv.py -w 14,0 --skip-build` | CV 仅评估 (复用已有缓存) |
 | `python scripts/eval_cv.py -w 7 -n 5000` | CV 窗口评估 (加载已有模型, GT 窗口正确偏移) |
+| `python scripts/eval_cross_window.py -m 7 -e 0 -n 5000 -r 3` | 跨窗口泛化评估 (CV模型→eval数据) |
 
 ## 规范路由（★）
 

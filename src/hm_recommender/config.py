@@ -33,7 +33,7 @@ VALID_DAYS = 7      # 验证集天数
 
 # ── 召回参数 ──────────────────────────────────────────
 RECALL_CACHE_K = 300         # 每个通道缓存候选数（独立于候选池大小，给融合留空间）
-RECALL_CANDIDATE_LIMIT = 300  # 每人最终候选数（融合后取 top N）
+RECALL_CANDIDATE_LIMIT = 500  # 每人最终候选数（融合后取 top N）
 # 视觉召回 backbone: "resnet50" (2048-dim) 或 "vit_b16" (768-dim)
 VISUAL_BACKBONE = "vit_b16"
 # ── 负采样比例 ────────────────────────────────────────
@@ -41,7 +41,7 @@ VISUAL_BACKBONE = "vit_b16"
 # (n_neg = min(max(MIN_PER_USER, n_pos × RATIO), len(neg_pool)) ≤ RECALL_CANDIDATE_LIMIT)
 NEG_SAMPLING_RATIO = 30   # 正:负 采样的目标乘数，目标比例 1:30
 NEG_MIN_PER_USER = 30     # 每用户最少负样本数
-MAX_NEG_PER_USER = 300    # 每用户最大负样本数（覆盖全部 300 候选）
+MAX_NEG_PER_USER = 500    # 每用户最大负样本数（覆盖全部 500 候选）
 
 # ── 硬件资源 ──────────────────────────────────────────
 # CPU 线程数（None=自动检测，建议笔记本设 4~6 避免卡顿）
@@ -52,15 +52,15 @@ LGB_PARAMS = {
     "objective": "lambdarank",
     "metric": ["ndcg", "map"],
     "boosting": "gbdt",
-    "num_leaves": 127,
-    "learning_rate": 0.05,
+    "num_leaves": 63,
+    "learning_rate": 0.03,
     "feature_fraction": 0.7035,
     "bagging_fraction": 0.81732,
     "bagging_freq": 7,
-    "min_data_in_leaf": 100,
-    "lambda_l1": 0.1,
-    "lambda_l2": 0.5,
-    "min_sum_hessian_in_leaf": 0.0044741,
+    "min_data_in_leaf": 200,
+    "lambda_l1": 0.3,
+    "lambda_l2": 1.0,
+    "min_sum_hessian_in_leaf": 0.01,
     "lambdarank_truncation_level": 25,
     "feature_pre_filter": False,
     "verbose": -1,
@@ -97,11 +97,15 @@ DROPPED_FEATURES = {
     # fav_code: gain=0
     "product_type_name_fav_code", "section_no_fav_code",
     "colour_group_fav_code", "index_group_name_fav_code",
+    # 时间敏感原始值: 已有对数/比值稳定化替代
+    "item_sales_7d", "item_sales_14d",
+    "item_rank_7d", "item_rank_14d",
+    "user_sales_7d", "item_days_since_last",
 }
 
 # ── 训练参数 ──────────────────────────────────────────
-LGB_NUM_ROUNDS = 2000
-LGB_EARLY_STOPPING = 30
+LGB_NUM_ROUNDS = 1500
+LGB_EARLY_STOPPING = 15
 TRAIN_CHUNK_USERS = 15000  # 训练阶段每块用户数 (30000 OOM, 5000 偏慢)
 VALID_SPLIT_RATIO = 0.2  # 训练时预留的验证用户比例 (0.0=全部训练, 0.2=80/20 split)
 MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")

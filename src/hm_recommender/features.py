@@ -279,6 +279,25 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 .alias("item_recency_score")
             )
 
+        # ── 量化分箱特征 (10分位 Int8，跨窗口稳定化) ──
+        qbin_feats = ["item_sales_7d", "item_sales_30d", "item_rank_7d",
+                      "item_rank_30d", "item_days_since_last"]
+        for qf in qbin_feats:
+            if qf in self._item_stats.columns:
+                vals = self._item_stats[qf].to_numpy().astype(np.float64)
+                # 去 NaN/Inf
+                mask = np.isfinite(vals) & (vals >= 0)
+                clean = vals[mask]
+                if len(clean) > 100 and clean.max() > clean.min():
+                    breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                    bins = np.searchsorted(breaks, vals).astype(np.int8)
+                    bins[~mask] = 0
+                else:
+                    bins = np.zeros(len(vals), dtype=np.int8)
+                self._item_stats = self._item_stats.with_columns(
+                    pl.Series(f"{qf}_qbin", bins)
+                )
+
         # ── 类目内价格归一化 ──
         if "price" in self.articles.columns and "product_type_name" in self.articles.columns:
             price_type_stats = (
@@ -490,7 +509,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             pl.col("user_purchase_freq_trend").fill_null(1.0).cast(pl.Float32),
         ])
         # ── 时间稳定化用户特征 (R208) ──
-        for d in [30, 90]:
+        for d in [7, 30, 90]:
             col = f"user_sales_{d}d"
             if col in self._user_stats.columns:
                 self._user_stats = self._user_stats.with_columns(
@@ -503,6 +522,23 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                   .otherwise(0.0).cast(pl.Float32)
                   .alias("user_sales_trend_30d_90d")
             )
+        # ── 用户量化分箱特征 (10分位 Int8) ──
+        qbin_user_feats = ["user_sales_7d", "user_sales_30d", "user_days_since_last"]
+        for qf in qbin_user_feats:
+            if qf in self._user_stats.columns:
+                vals = self._user_stats[qf].to_numpy().astype(np.float64)
+                mask = np.isfinite(vals) & (vals >= 0)
+                clean = vals[mask]
+                if len(clean) > 100 and clean.max() > clean.min():
+                    breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                    bins = np.searchsorted(breaks, vals).astype(np.int8)
+                    bins[~mask] = 0
+                else:
+                    bins = np.zeros(len(vals), dtype=np.int8)
+                self._user_stats = self._user_stats.with_columns(
+                    pl.Series(f"{qf}_qbin", bins)
+                )
+
         logger.info(f"    用户侧新特征 ({_time.time()-t_new:.1f}s)")
 
         # ── 复购数据: 直接构建 DataFrame，跳过中间 dict（节省 5-8 GB）──
