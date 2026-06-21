@@ -1,6 +1,6 @@
 # H&M 推荐系统 — 架构与基线规范
 
-**Version**: 3.3 | **Last Updated**: 2026-06-11 | **Audience**: AI agent + 开发者
+**Version**: 3.5 | **Last Updated**: 2026-06-21 | **Audience**: AI agent + 开发者
 
 ---
 
@@ -134,75 +134,255 @@ MAP@12 ≤ Recall@300（理论上限）
 
 ---
 
-## 3. 脚本依赖链 (Execution Order)
+## 3. 工作流规范 (Workflows)
 
-### 3.1 eval 模式完整流程
+以下 7 个场景覆盖所有日常操作。每个场景列出**可复制的命令序列**和**依赖关系**。
+
+### 3.0 命令速查
+
+| 命令 | 功能 | 缓存模式 |
+|------|------|----------|
+| `run_recall.py` | 批量运行 8 个启用通道 → `recall_channels/*.parquet` + 融合 | eval |
+| `run_recall.py --full` | 同上，全量用户 | full |
+| `rerank_eval.py -c <ch>` | 训练单通道 LightGBM 重排器 | eval |
+| `apply_reranker.py -c <ch>` | 应用单通道重排器 → `_reranked.parquet` | eval |
+| `apply_reranker.py --all` | 应用全部 8 通道重排器 | eval |
+| `rerank_fuse.py` | 重排+融合一体化 (Phase 1: 重排 8 通道, Phase 2: RRF 融合) | eval |
+| `rerank_fuse.py --full` | 同上，全量用户 (范围过滤+4分区) | full |
+| `fusion.py` | 独立 RRF 融合 (不重排，直接读已有 parquet) | eval |
+| `fusion.py --full` | 同上，全量用户 | full |
+| `prepare_features.py` | 重建 Feature Store → `features/` | eval/full |
+| `prepare_features.py --full` | 同上，全量用户 | full |
+| `train.py` | 时序隔离训练 LightGBM → `lgb_model.txt` | eval |
+| `train.py --cv` | 五折时间交叉验证 | eval |
+| `predict.py -n 5000 -r 5` | 采样评估 MAP@12 (5K×5 轮) | eval |
+| `predict.py` | 全量 75K 评估 MAP@12 | eval |
+| `predict.py --full` | Kaggle 提交 → `submission.csv` | full |
+| `eval_channels.py` | 逐通道 Recall@100/300 | eval |
+| `eval_channels.py --fusion-only` | 仅融合 Recall@300 | eval |
+| `tune_recall.py` | Optuna 调 recall budget/weight | eval |
+| `tune_lgb.py -s 0.1 -t 50` | Optuna 调 LightGBM 超参 | eval |
+| `validate.py -n 5000 -r 10` | 快速采样验证 MAP@12 | eval |
+| `validate.py --full` | 全量 75K 验证 MAP@12 | eval |
+| `run_cv.py` | 单窗口完整 CV (recall→fusion→features→train→eval) | eval |
+| `run_cv.py --joint` | 多窗口联合训练 (6 窗口训练 → 窗口 0 评估) | eval |
+| `prepare_cv_caches.py` | 预建 CV 窗口 Feature Store (并行) | eval |
+| `eval_cv.py -w 14 -n 5000` | CV 窗口评估 (GT 偏移) | eval |
+| `eval_cross_window.py -m 7 -e 0 -n 5000` | 跨窗口泛化评估 | eval |
+| `permutation_importance.py -n 3000` | Permutation Importance 特征审计 | eval |
+
+### 3.1 场景一：首次运行 (First Run)
+
+**前置条件**：`data/` 目录下有 `articles.csv`, `customers.csv`, `transactions_train.csv`。
 
 ```
-Step 1: 构建通道 parquet (首次或通道代码变更后)
-  各通道 recall_{name}.py → output/cache/recall_channels/{name}.parquet
-  注: parquet 中 user_id 已在数据加载时转为 Int32 (无需额外转换步骤)
+Phase 1 — 构建召回缓存 (约 30-60 分钟)
+─────────────────────────────────────────
+python scripts/run_recall.py
+  → output/cache/recall_channels/{8个通道}.parquet
+  → output/cache/recall/recall_cands.parquet  (融合后候选)
+  → output/cache/recall/recall_meta.parquet   (通道来源追踪)
 
-Step 2: 训练通道内重排器
-  rerank_eval.py → output/cache/channels/reranker/{name}_reranker_v2.pkl
 
-Step 3: 应用重排器（8 通道并行）
-  apply_reranker.py --all → 加载 Int32 parquet, 重排后写回
-  apply_reranker.py -c <name> → 单通道重排
+Phase 2 — 训练通道内重排器 (约 20 分钟)
+─────────────────────────────────────────
+python scripts/recall_channels/rerank_eval.py -c rule
+python scripts/recall_channels/rerank_eval.py -c trending
+python scripts/recall_channels/rerank_eval.py -c price_range
+python scripts/recall_channels/rerank_eval.py -c repurchase
+python scripts/recall_channels/rerank_eval.py -c cooccurrence
+python scripts/recall_channels/rerank_eval.py -c item2vec
+python scripts/recall_channels/rerank_eval.py -c complement
+# 注: profile 通道重排器退化，跳过
+  → output/cache/channels/reranker/{ch}_reranker_v2.pkl × 7
 
-Step 4: 评估各通道 Recall (可选)
-  eval_channels.py → 终端 R@100 / R@300
 
-Step 5: Optuna 调参
-  tune_recall.py → output/tune_recall_best.json
+Phase 3 — 应用重排器 + 重新融合 (推荐用一体化脚本)
+─────────────────────────────────────────
+python scripts/rerank_fuse.py
+  → 重排 8 通道 → RRF 融合 → output/cache/recall/recall_cands.parquet
 
-Step 6: 更新 experiment.py
-  编辑 _CHANNEL_DEFS 的 budget/weight
 
-Step 7: 构建 Feature Store
-  prepare_features.py → output/cache/features/
-
-Step 8: 构建融合召回缓存
-  fusion.py → output/cache/recall/
-  fusion.py --full → output/cache_full/recall/
-
-Step 9: 训练 LightGBM
-  train.py → output/lgb_model.txt
-
-Step 10: 验证 MAP@12
-  validate.py → 采样验证
-  validate.py --full → 全体验证买家评估
+Phase 4 — 构建特征 + 训练 + 评估
+─────────────────────────────────────────
+python scripts/prepare_features.py         # → output/cache/features/
+python scripts/train.py                    # → output/lgb_model.txt
+python scripts/predict.py -n 5000 -r 5     # → 终端 MAP@12
 ```
 
-### 3.2 增量变更后的最小重跑
+**验证**：运行验证门禁 §9 确认一切就绪。
 
-| 变更内容 | 需重跑的步骤 |
-|----------|-------------|
-| 修改某通道召回逻辑 | Step 1 (该通道) → Step 4 → Step 7 → Step 8 → Step 10 |
-| 仅修改 experiment.py 权重 | `fusion.py --full` → Step 10 |
-| 仅修改 LightGBM 特征/训练参数 | Step 7 → Step 9 → Step 10 |
-| 仅修改重排器 | Step 2 → Step 3 → Step 7 → Step 8 → Step 10 |
-| 首次运行或通道 parquet 重建后 | Step 3 (apply_reranker) |
+### 3.2 场景二：日常实验 (Daily Experiment)
 
-### 3.3 脚本分类（缓存隔离）
+**核心循环**：调参 → 重建融合 → 训练 → 评估。不重建通道缓存和重排器。
 
-| 脚本 | 模式 | 缓存目录 | 原因 |
+```
+# 1. (可选) 调 recall 权重
+python scripts/tune_recall.py
+  → 更新 experiment.py _CHANNEL_DEFS 的 budget/weight
+
+# 2. 重新融合 (新权重生效)
+python scripts/rerank_fuse.py
+
+# 3. 重新训练
+python scripts/train.py
+
+# 4. 评估
+python scripts/predict.py -n 5000 -r 5
+
+# 5. 留档
+# 编辑 docs/RESULTS.md 记录实验参数和 MAP@12
+```
+
+**也可用 run_cv.py 一键完成**：
+```
+python scripts/run_cv.py -w 0 --skip-build
+  → 跳过通道构建，仅 fusion → features → train → eval
+```
+
+### 3.3 场景三：通道变更 (Channel Change)
+
+修改了某个通道的召回逻辑（如 `cooccurrence.py` 或 `recall_cooccurrence.py`）。
+
+```
+# 1. 重建该通道缓存
+python scripts/recall_channels/recall_cooccurrence.py
+  → output/cache/recall_channels/cooccurrence.parquet
+
+# 2. 评估该通道 Recall (可选)
+python scripts/eval_channels.py -c cooccurrence
+
+# 3. 重训该通道重排器 + 应用重排 + 重新融合
+python scripts/recall_channels/rerank_eval.py -c cooccurrence
+python scripts/recall_channels/apply_reranker.py -c cooccurrence
+python scripts/rerank_fuse.py
+
+# 4. 重新训练 + 评估
+python scripts/train.py
+python scripts/predict.py -n 5000 -r 5
+```
+
+### 3.4 场景四：特征/训练变更 (Feature/Training Change)
+
+修改了 `features.py`、`DROPPED_FEATURES`、或训练参数。
+
+```
+# 1. 重建 Feature Store (must --force 覆盖已有)
+python scripts/prepare_features.py --force
+
+# 2. 重新训练
+python scripts/train.py
+
+# 3. 评估
+python scripts/predict.py -n 5000 -r 5
+```
+
+### 3.5 场景五：多窗口联合训练 (Multi-Window Joint Training)
+
+训练集覆盖 6 个滑动窗口，测试模型在窗口 0 (当前 eval 周) 的泛化能力。
+使用**周级查询分组** (`customer_id` + `_w{cutoff}`)，确保 LambdaRank 正确处理跨周数据。
+
+```
+# 1. 预建所有窗口的 Feature Store (可选并行)
+python scripts/prepare_cv_caches.py
+  → output/cache_cv/cutoff_{42,35,28,21,14,7,0}d/features/
+
+# 2. 联合训练 (6 窗口训练 → 窗口 0 评估)
+python scripts/run_cv.py --joint -n 5000
+  → train_cutoffs = [42, 35, 28, 21, 14, 7]
+  → eval_cutoffs  = [0]
+  → 每个窗口独立构建 recall→fusion→features→samples
+  → 合并前 customer_id 追加 _w{cutoff} 后缀
+  → 单次 lgb.fit(group_col="customer_id") 训练
+  → 窗口 0 评估 (separate eval on customer_id without suffix)
+
+# 3. 自定义训练/评估窗口
+python scripts/run_cv.py --joint --train-windows 35,28,21,14,7 --eval-windows 0,7 -n 3000
+
+# 4. 消融：禁用周级分组 (回退旧行为对比)
+python scripts/run_cv.py --joint --no-week-group -n 3000
+```
+
+**关键设计**：
+- 训练窗口**不包含**窗口 0 (避免信息泄露，测试跨时间泛化)
+- 周级分组确保同一用户在不同窗口进入不同 LambdaRank query group
+- 评估时使用原始 `customer_id` (不加后缀)，GT 窗口自动偏移
+
+### 3.6 场景六：全量提交 (Full Submission)
+
+```
+# 1. 构建全量通道缓存
+python scripts/run_recall.py --full
+python scripts/sort_channels.py --full       # 排序优化性能
+
+# 2. 重排 + 融合一体化 (生产模式)
+python scripts/rerank_fuse.py --full
+
+# 3. 构建全量 Feature Store
+python scripts/prepare_features.py --full
+
+# 4. 时序隔离训练 (仅用 eval 缓存，禁止 full)
+python scripts/train.py
+
+# 5. 生成提交
+python scripts/predict.py --full
+  → output/submission.csv
+```
+
+**注意**：Step 4 训练 MUST 使用 eval 缓存 (`cache/`)，不得用 `cache_full/`。
+提交预测量 1.37M 用户 × 12 = ~16.4M 商品。
+
+### 3.7 场景七：快速验证门禁 (Quick Gate)
+
+提交前或 CI 门禁用：
+
+```bash
+# 缓存完整性
+ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence,item2vec,complement}.parquet
+
+# 通道导入 + 仅 8 个活跃通道
+python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','price_range','profile','repurchase','rule','trending']; print('OK')"
+
+# 缓存隔离 (eval 脚本不得引用 cache_full)
+grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
+# 必须返回空
+
+# eval 脚本 full=True 检查
+grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py
+# 必须返回空
+
+# 采样评估 (快速)
+python scripts/validate.py -n 5000 -r 10
+
+# 全量评估 (慢, 约 40min)
+python scripts/validate.py --full
+```
+
+### 3.8 脚本模式分类
+
+| 脚本 | 模式 | 缓存目录 | 说明 |
 |------|------|----------|------|
-| `eval_channels.py` | **eval** | `cache/` | 逐通道评估 |
-| `tune_recall.py` | **eval** | `cache/` | 调参必须隔离 |
-| `rerank_eval.py` | **eval** | `cache/` | 重排器训练 |
-| `validate.py` | **eval** | `cache/` | MAP@12 采样验证 |
-| `ab_sample.py` | **eval** | `cache/` | A/B 快速对比 |
-| `feat_shap_audit.py` | **eval** | `cache/` | SHAP 特征审计 |
-| `apply_reranker.py --all` | **both** | `cache/` 或 `cache_full/` | 通道内重排 (支持 --full) |
-| `fusion.py` | **both** | `cache/` 或 `cache_full/` | 融合召回缓存 (独立) |
-| `predict.py -n N` | **eval** | `cache/` | 评估模式预测 |
-| `predict.py --full` | **full** | `cache_full/` | Kaggle 提交 |
-| `run_recall.py --full` | **full** | `cache_full/` | 全量召回缓存 |
-| `train.py --full` | **full** | `cache_full/` | 全量模型训练 |
-| `prepare_features.py --full` | **full** | `cache_full/` | 全量 Feature Store |
+| `eval_channels.py` | eval | `cache/` | 逐通道/融合 Recall |
+| `tune_recall.py` | eval | `cache/` | Optuna recall 调参 |
+| `tune_lgb.py` | eval | `cache/` | Optuna LightGBM 调参 |
+| `rerank_eval.py` | eval | `cache/` | 重排器训练 |
+| `train.py` | eval | `cache/` | 时序隔离训练（仅 eval） |
+| `validate.py` | eval | `cache/` | 采样/全量 MAP@12 |
+| `ab_sample.py` | eval | `cache/` | A/B 快速对比 |
+| `feat_shap_audit.py` | eval | `cache/` | SHAP 特征审计 |
+| `run_cv.py` | eval | `cache_cv/` | CV 窗口隔离 |
+| `eval_cv.py` | eval | `cache_cv/` | CV 窗口评估 |
+| `eval_cross_window.py` | eval | `cache_cv/` | 跨窗口泛化 |
+| `permutation_importance.py` | eval | `cache/` | 特征重要性审计 |
+| `predict.py -n N` | eval | `cache/` | 采样评估预测 |
+| `run_recall.py` | both | `cache/` 或 `cache_full/` | 通道召回 |
+| `rerank_fuse.py` | both | `cache/` 或 `cache_full/` | 重排+融合一体化 |
+| `fusion.py` | both | `cache/` 或 `cache_full/` | 独立融合 |
+| `apply_reranker.py` | both | `cache/` 或 `cache_full/` | 通道内重排 |
+| `prepare_features.py` | both | `cache/` 或 `cache_full/` | Feature Store |
+| `predict.py --full` | full | `cache_full/` | Kaggle 提交 |
 
-**完整数据完整性规则**：详见 `docs/rules/data-integrity.md`（R001-R004）。
+**完整数据完整性规则**：详见 `docs/rules/data-integrity.md`。
 
 ---
 
@@ -276,7 +456,12 @@ TrainingSampleBuilder.build():
      - 若正样本=0: 保底机制 → 随机从 GT_u 选一个未召回商品加入 (safeguard)
   3. 组内随机打乱 (shuffle=True, 防止 LambdaRank 数据序躺平)
   4. 分块 (chunk_users=15000) 构造特征 + 写临时 parquet
-  5. 全量验证期买家参与训练，无内部 holdout（LightGBM num_boost_round=1000 固定轮次）
+
+时序隔离训练 (train.py):
+  验证周 7 天按时序切分为:
+    - 训练标签: 前 75% 天数 (约 5 天) 的购买 → valid_train
+    - 验证标签: 后 25% 天数 (约 2 天) 的购买 → valid_val
+  分别构造样本 → train_df, valid_df 时序隔离, 无标签重叠
 ```
 
 ### 5.2 LightGBM 参数
@@ -284,10 +469,13 @@ TrainingSampleBuilder.build():
 | 参数 | 值 | 说明 |
 |------|-----|------|
 | `objective` | `lambdarank` | 排序损失 |
-| `num_leaves` | 16 | Optuna v2 调参结果 |
-| `learning_rate` | 0.011252 | 当前最佳学习率 (best_iteration=706) |
+| `num_leaves` | 63 | 降低过拟合（原 127） |
+| `learning_rate` | 0.03 | 降低学习率（原 0.05） |
+| `min_data_in_leaf` | 200 | 增大最小叶子样本（原 100） |
+| `lambda_l1` | 0.3 | 加强 L1 正则化（原 0.1） |
+| `lambda_l2` | 1.0 | 加强 L2 正则化（原 0.5） |
 | `lambdarank_truncation_level` | 25 | 截断级别 |
-| `early_stopping` | 30 | 早停轮次 |
+| `early_stopping` | 15 | 早停轮次（原 30, 时序验证下更保守） |
 | `eval_at` | [12] | 按 MAP@12 早停 |
 | `num_threads` | 环境变量 `CPU_NUM_THREADS` 控制 |
 
@@ -295,9 +483,10 @@ TrainingSampleBuilder.build():
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| `num_boost_round` | 1000 | 最大训练轮次（上限），实际由 early_stopping=30 决定最佳轮次 |
-| 训练集 | 全部验证期买家 (~73K) | 历史数据为特征源，最后 7 天为标签源 |
-| 内部 holdout | 无 | 已移除，全量验证期买家参与训练 |
+| `num_boost_round` | 1500 | 最大训练轮次（上限），实际由 early_stopping=15 决定最佳轮次 |
+| 训练集 | 验证周前 5 天买家 | 历史数据为特征源，验证周前 5 天为标签源 |
+| 验证集 | 验证周后 2 天买家 | 用于 early stopping，时序隔离无标签重叠 |
+| 内部 holdout | 时序切分 | 验证周前 75% 天数 → 训练标签，后 25% → 验证标签 |
 
 ---
 
@@ -405,7 +594,210 @@ python scripts/validate.py --full
 
 ---
 
-## 10. 规范体系说明
+## 10. 评估迭代协议 (Evaluation Protocol)
+
+### 10.1 核心原则
+
+```
+单窗口提升 ≠ 多窗口泛化。必须在两级协议中验证：
+  Tier 1 (快速迭代): 过滤无效改动，允许假阳性
+  Tier 2 (可信验证): 确认真实提升，杜绝假阳性
+```
+
+**铁律**：Tier 1 ↑ 但 Tier 2 ↓ → **丢弃改动**，不计入 RESULTS.md。
+
+### 10.2 Tier 1 — 快速迭代（每次改动后）
+
+```bash
+python scripts/train.py
+python scripts/predict.py -n 5000 -r 5
+```
+
+- 用时：~20 min
+- 输出：`MAP@12 = mean ± std`（5K 用户 × 5 轮）
+- 判定：`delta > 1 × std` → 进入 Tier 2，否则丢弃
+- 运行 `train.py` 前需确保 `output/cache/` 是最新的（通道缓存 + 融合 + Feature Store）
+
+### 10.3 Tier 2 — 可信验证（声称提升前）
+
+```bash
+# 跨窗口泛化（推荐，较快）
+python scripts/eval_cross_window.py -m 7 -e 0 -n 5000 -r 3
+
+# 完整多窗口联合训练（最可信，较慢）
+python scripts/run_cv.py --joint -n 5000
+```
+
+- eval_cross_window：用时 ~15 min，用窗口 7 模型评估窗口 0
+- run_cv --joint：用时 ~2-4h，6 窗口训练 → 窗口 0 评估
+- 判定：`delta > 0` 且 Tier 1 方向一致 → **确认提升，写入 RESULTS.md**
+
+### 10.4 Baseline 建立（首次 / 重大变更后）
+
+建立三层基线，写入 `docs/RESULTS.md`：
+
+```bash
+# L1: 单窗口基线 (最快，~20min)
+python scripts/train.py
+python scripts/predict.py -n 5000 -r 5
+
+# L2: 跨窗口偏移 (诊断过拟合，~15min)
+python scripts/eval_cross_window.py -m 7 -e 0 -n 5000 -r 3
+
+# L3: 多窗口联合 (泛化能力，~2-4h，可选)
+python scripts/prepare_cv_caches.py -w 42,35,28,21,14,7,0
+python scripts/run_cv.py --joint -n 5000
+```
+
+记录格式：
+
+```
+Baseline vN | 日期: YYYY-MM-DD | 触发: 描述
+  Tier1 single_window:  MAP@12 = 0.xxxx ± 0.000x
+  Tier2 cross_window:   MAP@12 = 0.xxxx ± 0.000x  (train_w7 → eval_w0)
+  Tier2 joint_6w:       MAP@12 = 0.xxxx  (可选)
+  通道: 8 个活跃 (rule/trending/price_range/profile/repurchase/cooccurrence/item2vec/complement)
+  LGBM: nl=63, lr=0.03, ff=0.7035, bf=0.81732, l1=0.3, l2=1.0, es=15
+  特征: 12 组全部启用, DROPPED_FEATURES={N} 项
+  候选: 融合后 RECALL_CANDIDATE_LIMIT=500
+```
+
+### 10.5 迭代决策树
+
+```
+改动特征/通道/参数
+    │
+    ▼
+Tier 1: predict.py -n 5000 -r 5
+    │
+    ├── MAP ↓ 或 Δ < 1σ  → 丢弃
+    │
+    └── MAP ↑ ≥ 1σ
+            │
+            ▼
+        Tier 2: eval_cross_window.py -m 7 -e 0
+            │
+            ├── MAP ↓      → 过拟合，丢弃
+            │
+            └── MAP ↑      → 确认提升
+                    │
+                    ▼
+              写入 docs/RESULTS.md
+              记录 delta + 关键参数
+```
+
+### 10.6 实验留档规范
+
+每次确认的提升写入 `docs/RESULTS.md`：
+
+```markdown
+## [YYYY-MM-DD] 实验名称
+
+- **变更**: 描述做了什么
+- **Tier 1**: MAP@12 = 0.xxxx → 0.yyyy (Δ = +0.00zz)
+- **Tier 2**: cross_window MAP@12 = 0.xxxx → 0.yyyy (Δ = +0.00zz)
+- **备注**: 关键参数变更 / 发现
+```
+
+---
+
+## 11. Baseline 定义 (v1)
+
+以下为当前最新 baseline 的快照。每次 baseline 更新后，本节同步修改。
+
+### 11.1 通道配置
+
+**8 个活跃通道**（来源：`experiment.py:41-111`）：
+
+| 通道 | budget | weight | 说明 |
+|------|--------|--------|------|
+| `trending` | 300 | 10 | 时间衰减流行度 + 品类过滤 |
+| `cooccurrence` | 300 | 9 | 时间加权 Jaccard (λ=0.02) + 视觉边 |
+| `rule` | 300 | 7 | 用户历史品类 → 热门商品 |
+| `price_range` | 300 | 6 | 25 分位数桶，价格偏好匹配 |
+| `repurchase` | 300 | 6 | 历史购买按频次×时间衰减排序 |
+| `profile` | 300 | 4 | 年龄/会员/时尚度分组热门 |
+| `item2vec` | 300 | 4 | Word2Vec 序列嵌入 + 余弦相似 |
+| `complement` | 300 | 4 | 同交易互补 (Lift) |
+
+**6 个禁用通道**：`global_hot`, `item_attribute`, `als`, `two_tower`, `content`, `geo`, `visual`
+
+### 11.2 融合参数
+
+| 参数 | 值 |
+|------|-----|
+| 策略 | Weighted RRF |
+| K | 60 |
+| 每通道候选 | 300 (RECALL_CACHE_K) |
+| 融合后上限 | 500 (RECALL_CANDIDATE_LIMIT) |
+
+### 11.3 LightGBM 超参
+
+| 参数 | 值 | 参数 | 值 |
+|------|-----|------|-----|
+| `objective` | `lambdarank` | `num_leaves` | 63 |
+| `learning_rate` | 0.03 | `feature_fraction` | 0.7035 |
+| `bagging_fraction` | 0.81732 | `bagging_freq` | 7 |
+| `min_data_in_leaf` | 200 | `lambda_l1` | 0.3 |
+| `lambda_l2` | 1.0 | `lambdarank_truncation_level` | 25 |
+| `num_boost_round` | 1500 | `early_stopping` | 15 |
+| `eval_at` | [12] | `random_state` | 610 |
+
+### 11.4 特征配置
+
+**12 个特征组全部启用**（来源：`experiment.py:287-349`）：
+
+| 组名 | 内容 | 状态 |
+|------|------|------|
+| `recall_channel` | 召回通道来源 + rank_norm | 启用 |
+| `item_stats` | 商品热度/排名/寿命 | 启用 |
+| `user_stats` | 用户活跃/购买频次 | 启用 |
+| `price` | 价格交叉特征 | 启用 |
+| `user_profile` | 用户画像编码 | 启用 |
+| `item_attrs` | 商品属性编码 | 启用 |
+| `fav_matching` | 用户偏好-商品匹配 | 启用 |
+| `cross_features` | 用户-商品交叉特征 | 启用 |
+| `repurchase` | 复购标记特征 | 启用 |
+| `seasonal` | 季节匹配特征 | 启用 |
+| `user_cat` | 用户-品类交互 | 启用 |
+| `temporal_decay` | 时序衰减特征 | 启用 |
+
+**DROPPED_FEATURES**（`config.py:76-115`）：~60 项被排除，包含 SHAP 伪特征、死特征、被 share 覆盖的统计特征、时间敏感原始值、log/ratio/trend 类特征。
+
+### 11.5 训练配置
+
+| 参数 | 值 |
+|------|-----|
+| 训练集 | 验证周前 75% 天数 (约 5 天) 有购买的用户 |
+| 验证集 | 验证周后 25% 天数 (约 2 天) 有购买的用户 |
+| 负正比 | 30:1 (NEG_SAMPLING_RATIO=30) |
+| 最少负样本 | 30 per user (NEG_MIN_PER_USER) |
+| 分块大小 | 15,000 用户 (TRAIN_CHUNK_USERS) |
+| 验证集切分 | 0.2 (VALID_SPLIT_RATIO) |
+
+### 11.6 性能约束
+
+| 约束 | 值 |
+|------|-----|
+| 峰值内存 | ≤12 GB |
+| 全链路 dtype | Int32/Float32 |
+| Parquet 排序 | 按 user_id (R115) |
+| 融合范围过滤 | predicate pushdown (R116) |
+| RRF group_by | 4 分区 (R117) |
+
+### 11.7 评估指标
+
+| Tier | 评估方式 | MAP@12 | 用户 | 说明 |
+|------|---------|--------|------|------|
+| **Tier 1** | 单窗口 (w0 train→eval) | **0.03103** ± 0.00048 | 5K×5 轮 | 快速迭代基线 |
+| Tier 2 | 跨窗口 (w7 train→w0 eval) | 待测 | 5K×3 轮 | 泛化验证 |
+| Tier 2 | 多窗口联合 (w42-7→w0) | 待测 | 全量 | 最强泛化 |
+
+所有指标在**验证期买家**（~75K）上计算，非验证期买家无法评估 MAP。
+
+---
+
+## 12. 规范体系说明
 
 本项目采用分层规范，避免单文件臃肿：
 
@@ -465,6 +857,8 @@ docs/
 
 | 日期 | 版本 | 变更 | 来源 |
 |------|------|------|------|
+| 2026-06-21 | 3.5 | 新增 §10 评估迭代协议 (Tier1/Tier2) + §11 Baseline 定义 (通道/参数/特征/训练配置快照)；老 §10→§12 重编号 | 评估规范化 |
+| 2026-06-20 | 3.4 | §3 重写为 7 场景工作流：首次运行/日常实验/通道变更/特征训练变更/多窗口联合/全量提交/快速门禁；命令速查表对齐实际脚本；新增 tune_lgb.py 文档 | 工作流规范化 |
 | 2026-06-11 | 3.3 | Spec 审计：修复 CLAUDE.md MAP@12 0.225→0.0367、best_iteration 1000→706；§5.3 early_stopping 矛盾修正；CLAUDE.md 对齐 Mature 模板 | spec-harness-starter 审计 |
 | 2026-06-09 | 3.1 | user_id Utf8→Int32 全管线迁移：apply_reranker.py memmap 重排 + 下游 int32 适配 | 性能优化 |
 | 2026-06-10 | 3.2 | user_id 转换前置到数据加载层：build_user_id_mapping() + convert_customer_ids() 替代 convert_user_id.py，移除独立转换步骤 | 架构优化 |

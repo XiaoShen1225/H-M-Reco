@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 from sklearn.base import BaseEstimator, TransformerMixin
 from .utils import get_logger
-from .config import DROPPED_FEATURES, RECALL_CANDIDATE_LIMIT
+from .config import DROPPED_FEATURES, RECALL_CANDIDATE_LIMIT, OUTPUT_DIR
 
 logger = get_logger(__name__)
 
@@ -280,16 +280,29 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             )
 
         # ── 量化分箱特征 (10分位 Int8，跨窗口稳定化) ──
+        # 全局锚定分箱：首次构建时保存分位断点，后续复用，保证两窗口语义一致
+        _qbin_breaks_path = pathlib.Path(OUTPUT_DIR) / "cache" / "features" / "qbin_breaks.json"
+        _qbin_breaks = {}
+        if _qbin_breaks_path.exists():
+            with open(_qbin_breaks_path) as f:
+                _qbin_breaks = json.load(f)
+                logger.info(f"    加载全局分箱断点: {len(_qbin_breaks)} features")
+        _qbin_updated = False
+
         qbin_feats = ["item_sales_7d", "item_sales_30d", "item_rank_7d",
                       "item_rank_30d", "item_days_since_last"]
         for qf in qbin_feats:
             if qf in self._item_stats.columns:
                 vals = self._item_stats[qf].to_numpy().astype(np.float64)
-                # 去 NaN/Inf
                 mask = np.isfinite(vals) & (vals >= 0)
                 clean = vals[mask]
                 if len(clean) > 100 and clean.max() > clean.min():
-                    breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                    if qf in _qbin_breaks:
+                        breaks = np.array(_qbin_breaks[qf], dtype=np.float64)
+                    else:
+                        breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                        _qbin_breaks[qf] = breaks.tolist()
+                        _qbin_updated = True
                     bins = np.searchsorted(breaks, vals).astype(np.int8)
                     bins[~mask] = 0
                 else:
@@ -522,7 +535,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                   .otherwise(0.0).cast(pl.Float32)
                   .alias("user_sales_trend_30d_90d")
             )
-        # ── 用户量化分箱特征 (10分位 Int8) ──
+        # ── 用户量化分箱特征 (10分位 Int8，复用全局锚定断点) ──
         qbin_user_feats = ["user_sales_7d", "user_sales_30d", "user_days_since_last"]
         for qf in qbin_user_feats:
             if qf in self._user_stats.columns:
@@ -530,7 +543,12 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 mask = np.isfinite(vals) & (vals >= 0)
                 clean = vals[mask]
                 if len(clean) > 100 and clean.max() > clean.min():
-                    breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                    if qf in _qbin_breaks:
+                        breaks = np.array(_qbin_breaks[qf], dtype=np.float64)
+                    else:
+                        breaks = np.percentile(clean, np.linspace(0, 100, 11))[1:-1]
+                        _qbin_breaks[qf] = breaks.tolist()
+                        _qbin_updated = True
                     bins = np.searchsorted(breaks, vals).astype(np.int8)
                     bins[~mask] = 0
                 else:
@@ -538,6 +556,196 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 self._user_stats = self._user_stats.with_columns(
                     pl.Series(f"{qf}_qbin", bins)
                 )
+
+        if _qbin_updated:
+            _qbin_breaks_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(_qbin_breaks_path, "w") as f:
+                json.dump(_qbin_breaks, f)
+            logger.info(f"    保存全局分箱断点: {list(_qbin_breaks.keys())}")
+
+        # ── 用户折扣倾向: 历史购买中低于商品均价的占比 ──
+        t_disc = _time.time()
+        if "price" in h.columns and self._article_price_df is not None:
+            discount_df = (
+                h.lazy().select(["customer_id", "article_id", "price"])
+                .join(self._article_price_df.lazy(), on="article_id")
+                .with_columns(
+                    (pl.col("price") < pl.col("_item_price")).cast(pl.Int32).alias("_on_sale")
+                )
+                .group_by("customer_id")
+                .agg([
+                    pl.col("_on_sale").sum().alias("_discount_buys"),
+                    pl.len().alias("_total_buys"),
+                ])
+                .with_columns(
+                    (pl.col("_discount_buys").cast(pl.Float32)
+                     / pl.col("_total_buys").cast(pl.Float32).replace({0.0: 1.0}))
+                    .cast(pl.Float32).alias("user_discount_propensity")
+                )
+                .select(["customer_id", "user_discount_propensity"])
+                .collect(streaming=True)
+            )
+            self._user_stats = self._user_stats.join(discount_df, on="customer_id", how="left")
+        self._user_stats = self._user_stats.with_columns(
+            pl.col("user_discount_propensity").fill_null(0.0).cast(pl.Float32)
+            if "user_discount_propensity" in self._user_stats.columns
+            else pl.lit(0.0).cast(pl.Float32).alias("user_discount_propensity")
+        )
+        logger.info(f"    user_discount_propensity ({_time.time()-t_disc:.1f}s)")
+
+        # ── 复购因子: user (总购买次数/独立商品数) & item (总购买次数/独立客户数) ──
+        t_rf = _time.time()
+        user_unique_items = (
+            h.lazy().group_by("customer_id")
+            .agg(pl.col("article_id").n_unique().alias("user_unique_items"))
+            .collect(streaming=True)
+        )
+        self._user_stats = self._user_stats.join(user_unique_items, on="customer_id", how="left")
+        self._user_stats = self._user_stats.with_columns(
+            pl.when(pl.col("user_unique_items").fill_null(0) > 0)
+              .then(pl.col("user_item_count").cast(pl.Float32)
+                    / pl.col("user_unique_items").cast(pl.Float32))
+              .otherwise(1.0).cast(pl.Float32)
+              .alias("repurchase_factor_user")
+        )
+        if "item_sales_count" in self._item_stats.columns and "item_unique_customers" in self._item_stats.columns:
+            self._item_stats = self._item_stats.with_columns(
+                pl.when(pl.col("item_unique_customers").fill_null(0) > 0)
+                  .then(pl.col("item_sales_count").cast(pl.Float32)
+                        / pl.col("item_unique_customers").cast(pl.Float32))
+                  .otherwise(1.0).cast(pl.Float32)
+                  .alias("repurchase_factor_item")
+            )
+        logger.info(f"    repurchase_factor ({_time.time()-t_rf:.1f}s)")
+
+        # ── 销售渠道分布: 用户线上线下偏好 + 商品线上线下分布 ──
+        t_ch = _time.time()
+        if "sales_channel_id" in h.columns:
+            # 用户渠道偏好
+            user_ch_dist = (
+                h.lazy().group_by("customer_id")
+                .agg([
+                    pl.col("sales_channel_id").eq(1).sum().alias("_ch_offline"),
+                    pl.col("sales_channel_id").eq(2).sum().alias("_ch_online"),
+                    pl.len().alias("_ch_total"),
+                ])
+                .with_columns([
+                    (pl.col("_ch_offline").cast(pl.Float32)
+                     / pl.col("_ch_total").cast(pl.Float32)).cast(pl.Float32).alias("user_pct_offline"),
+                    (pl.col("_ch_online").cast(pl.Float32)
+                     / pl.col("_ch_total").cast(pl.Float32)).cast(pl.Float32).alias("user_pct_online"),
+                ])
+                .select(["customer_id", "user_pct_offline", "user_pct_online"])
+                .collect(streaming=True)
+            )
+            self._user_stats = self._user_stats.join(user_ch_dist, on="customer_id", how="left")
+            # 商品渠道分布
+            item_ch_dist = (
+                h.lazy().group_by("article_id")
+                .agg([
+                    pl.col("sales_channel_id").eq(1).sum().alias("_ch_offline"),
+                    pl.col("sales_channel_id").eq(2).sum().alias("_ch_online"),
+                    pl.len().alias("_ch_total"),
+                ])
+                .with_columns([
+                    (pl.col("_ch_offline").cast(pl.Float32)
+                     / pl.col("_ch_total").cast(pl.Float32)).cast(pl.Float32).alias("item_pct_offline"),
+                    (pl.col("_ch_online").cast(pl.Float32)
+                     / pl.col("_ch_total").cast(pl.Float32)).cast(pl.Float32).alias("item_pct_online"),
+                ])
+                .select(["article_id", "item_pct_offline", "item_pct_online"])
+                .collect(streaming=True)
+            )
+            self._item_stats = self._item_stats.join(item_ch_dist, on="article_id", how="left")
+        # 填充默认值
+        for col in ["user_pct_offline", "user_pct_online"]:
+            if col in self._user_stats.columns:
+                self._user_stats = self._user_stats.with_columns(pl.col(col).fill_null(0.5).cast(pl.Float32))
+            else:
+                self._user_stats = self._user_stats.with_columns(pl.lit(0.5).cast(pl.Float32).alias(col))
+        for col in ["item_pct_offline", "item_pct_online"]:
+            if col in self._item_stats.columns:
+                self._item_stats = self._item_stats.with_columns(pl.col(col).fill_null(0.5).cast(pl.Float32))
+            else:
+                self._item_stats = self._item_stats.with_columns(pl.lit(0.5).cast(pl.Float32).alias(col))
+        logger.info(f"    sales_channel_dist ({_time.time()-t_ch:.1f}s)")
+
+        # ── 用户品类偏好分布 (index_group_name: Ladieswear/Menswear/Baby/Children 等) ──
+        t_gender = _time.time()
+        if "index_group_name" in self.articles.columns:
+            art_index = self.articles.select([
+                pl.col("article_id").cast(pl.Int32),
+                pl.col("index_group_name").cast(pl.Utf8),
+            ])
+            user_index_dist = (
+                h.lazy().select(["customer_id", "article_id"])
+                .join(art_index.lazy(), on="article_id")
+                .with_columns(pl.lit(1).alias("_one"))
+                .group_by(["customer_id", "index_group_name"])
+                .len()
+                .collect(streaming=True)
+            )
+            # pivot to wide: per-user proportion per index_group
+            user_index_pivot = (
+                user_index_dist.lazy()
+                .with_columns(pl.col("len").cast(pl.Float32))
+                .sort(["customer_id", "index_group_name"])
+                .collect()
+                .pivot(
+                    values="len", index="customer_id",
+                    on="index_group_name", aggregate_function="first"
+                ).fill_null(0.0)
+                .with_columns(pl.col("customer_id").cast(pl.Int32))
+            )
+            # normalize to proportions
+            ig_cols = [c for c in user_index_pivot.columns if c != "customer_id"]
+            user_index_pivot = user_index_pivot.with_columns(
+                pl.sum_horizontal(ig_cols).alias("_total")
+            )
+            for c in ig_cols:
+                user_index_pivot = user_index_pivot.with_columns(
+                    (pl.col(c) / pl.col("_total").replace({0.0: 1.0})).cast(pl.Float32).alias(f"user_idx_{c}")
+                ).drop(c)
+            user_index_pivot = user_index_pivot.drop("_total")
+            self._user_index_dist_df = user_index_pivot.select(
+                ["customer_id"] + [pl.col(f"user_idx_{c}").cast(pl.Float32) for c in ig_cols]
+            )
+            self._index_group_values = ig_cols
+        else:
+            self._user_index_dist_df = None
+            self._index_group_values = []
+        logger.info(f"    user_index_dist ({_time.time()-t_gender:.1f}s)")
+
+        # ── 每商品购买者中位年龄 ──
+        t_age = _time.time()
+        _has_age = False
+        if self.customers is not None and "age" in self.customers.columns:
+            cid_dtype = self.customers["customer_id"].dtype
+            if cid_dtype in (pl.Int32, pl.Int64):
+                try:
+                    cust_age = self.customers.select([
+                        pl.col("customer_id").cast(pl.Int32),
+                        pl.col("age").cast(pl.Float32),
+                    ])
+                    median_buyer_age = (
+                        h.lazy().select(["customer_id", "article_id"])
+                        .join(cust_age.lazy(), on="customer_id")
+                        .group_by("article_id")
+                        .agg(pl.col("age").median().alias("item_median_buyer_age"))
+                        .collect(streaming=True)
+                    )
+                    self._item_stats = self._item_stats.join(median_buyer_age, on="article_id", how="left")
+                    self._item_stats = self._item_stats.with_columns(
+                        pl.col("item_median_buyer_age").fill_null(32.0).cast(pl.Float32)
+                    )
+                    _has_age = True
+                except Exception:
+                    pass
+        if not _has_age:
+            self._item_stats = self._item_stats.with_columns(
+                pl.lit(32.0).cast(pl.Float32).alias("item_median_buyer_age")
+            )
+        logger.info(f"    item_median_buyer_age ({_time.time()-t_age:.1f}s)")
 
         logger.info(f"    用户侧新特征 ({_time.time()-t_new:.1f}s)")
 
@@ -569,12 +777,14 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     pl.col("article_id").cast(pl.Int32),
                     pl.col("_item_price").cast(pl.Float32),
                 ])
-            user_price_agg = h.lazy().group_by("customer_id").agg(
-                pl.col("price").mean().alias("_user_avg_price")
-            ).collect(streaming=True)
+            user_price_agg = h.lazy().group_by("customer_id").agg([
+                pl.col("price").mean().alias("_user_avg_price"),
+                pl.col("price").std().alias("_user_price_std"),
+            ]).collect(streaming=True)
             self._user_price_df = user_price_agg.select([
                 pl.col("customer_id").cast(pl.Int32),
                 pl.col("_user_avg_price").cast(pl.Float32),
+                pl.col("_user_price_std").fill_null(0.0).cast(pl.Float32),
             ])
             self._article_price_map = {}  # 保持向后兼容
             self._user_avg_price_map = {}
@@ -1009,6 +1219,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "user_item_share",
         ])
         names += sorted(["item_sales_temporal_decay", "price_log_deviation"])
+        names += sorted([
+            "price_deviation_std", "sales_channel_similarity",
+            "age_deviation_from_median", "gender_propensity",
+        ])
         names += sorted(self._recall_feature_names)
         # 视觉特征始终包含 — 模型训练时有，无视觉服务时填零
         names += sorted(["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"])
@@ -1077,6 +1291,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             ("user_season", self._user_season_df, "customer_id"),
             ("user_season_div", self._user_season_div_df, "customer_id"),
             ("user_cat", self._user_cat_df, "customer_id"),
+            ("user_index_dist", self._user_index_dist_df, "customer_id"),
         ]
 
         for name, df, key_col in tables:
@@ -1094,6 +1309,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._user_season_div_df = None
         self._user_cat_df = None
         self._user_cat_flat_df = None
+        self._user_index_dist_df = None
 
     # ── sklearn 接口 ──────────────────────────────────────
 
@@ -1121,6 +1337,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "user_season": "_user_season_df",
             "user_season_div": "_user_season_div_df",
             "user_cat": "_user_cat_df",
+            "user_index_dist": "_user_index_dist_df",
         }
         df = getattr(self, attr_map.get(name, ""), None)
         if df is not None and batch_user_ids:
@@ -1677,7 +1894,78 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                   .otherwise(0.0)
                   .alias("price_log_deviation"))
 
+        # ── 价格标准化偏差: (item_price - user_mean) / user_std ──
+        # 注: _user_price_std 来自 _user_price_df，_user_feat_df join 后加入 pairs eager
+        if "_user_avg_price" in pairs.columns or "_user_price_std" in pairs.columns:
+            cross_exprs.append(
+                pl.when(pl.col("_user_price_std").fill_null(0) > 0)
+                  .then((pl.col("price_diff_user_item").fill_null(0)
+                         / pl.col("_user_price_std").fill_null(1.0)))
+                  .otherwise(0.0).cast(pl.Float32)
+                  .alias("price_deviation_std")
+            )
+        else:
+            cross_exprs.append(pl.lit(0.0).cast(pl.Float32).alias("price_deviation_std"))
+
+        # ── 销售渠道相似度: user渠道偏好 × item渠道分布 ──
+        if "user_pct_offline" in pairs.columns and "item_pct_offline" in pairs.columns:
+            cross_exprs.append(
+                (pl.col("user_pct_offline").fill_null(0.5) * pl.col("item_pct_offline").fill_null(0.5)
+                 + pl.col("user_pct_online").fill_null(0.5) * pl.col("item_pct_online").fill_null(0.5))
+                  .cast(pl.Float32).alias("sales_channel_similarity")
+            )
+        else:
+            cross_exprs.append(pl.lit(0.5).cast(pl.Float32).alias("sales_channel_similarity"))
+
+        # ── 年龄偏差: user_age - item 购买者中位年龄 ──
+        if "user_age" in pairs.columns and "item_median_buyer_age" in pairs.columns:
+            cross_exprs.append(
+                (pl.col("user_age").fill_null(32.0)
+                 - pl.col("item_median_buyer_age").fill_null(32.0))
+                  .cast(pl.Float32).alias("age_deviation_from_median")
+            )
+        else:
+            cross_exprs.append(pl.lit(0.0).cast(pl.Float32).alias("age_deviation_from_median"))
+
         pairs_lazy = pairs_lazy.with_columns(cross_exprs)
+
+        # ── 品类偏好匹配 (gender_propensity): user历史index_group分布 × article当前组 ──
+        _has_gender = False
+        if self._user_index_dist_df is not None and self._index_group_values:
+            ig_vals = self._index_group_values
+            # 确保 index_group_name 在 lazy plan 中可用
+            if not _has_article_feat and self._article_attr_df is not None and "index_group_name" in self._article_attr_df.columns:
+                pairs_lazy = pairs_lazy.join(
+                    self._article_attr_df.lazy().select(["article_id", "index_group_name"]),
+                    on="article_id", how="left"
+                )
+            user_ig_batch = self._get_user_table("user_index_dist", batch_user_ids)
+            if user_ig_batch is not None:
+                pairs_lazy = pairs_lazy.join(user_ig_batch.lazy(), on="customer_id", how="left")
+                ig_match_parts = []
+                for ig in ig_vals:
+                    ig_col = f"user_idx_{ig}"
+                    if ig_col in user_ig_batch.columns:
+                        ig_match_parts.append(
+                            pl.when(pl.col("index_group_name").cast(pl.Utf8).eq(pl.lit(ig)))
+                              .then(pl.col(ig_col).fill_null(0.0))
+                              .otherwise(0.0)
+                        )
+                if ig_match_parts:
+                    pairs_lazy = pairs_lazy.with_columns(
+                        sum(ig_match_parts).cast(pl.Float32).alias("gender_propensity")
+                    )
+                    _has_gender = True
+                    # 删除冗余的 user_idx_* 列（从 join 后的 lazy frame 中）
+                    drop_ig_cols = [f"user_idx_{ig}" for ig in ig_vals
+                                    if f"user_idx_{ig}" in user_ig_batch.columns]
+                    if drop_ig_cols:
+                        pairs_lazy = pairs_lazy.drop(drop_ig_cols)
+            del user_ig_batch
+        if not _has_gender:
+            pairs_lazy = pairs_lazy.with_columns(
+                pl.lit(0.0).cast(pl.Float32).alias("gender_propensity")
+            )
 
         # ── 季节特征 ──
         if self._season_features.get("enabled"):
@@ -1996,6 +2284,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _write(self._user_season_df, "user_season.parquet")
         _write(self._user_season_div_df, "user_season_div.parquet")
         _write(self._user_cat_df, "user_cat.parquet")
+        _write(self._user_index_dist_df, "user_index_dist.parquet")
 
         # 展平 user_cat → (customer_id, cat_col, cat_value, cnt) 供 hash join 加速
         if self._user_cat_df is not None and self._cat_cols:
@@ -2028,6 +2317,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "season_features": self._season_features,
             "current_season": self._current_season,
             "cat_cols": self._cat_cols,
+            "index_group_values": getattr(self, "_index_group_values", []),
         }
         misc_path = os.path.join(store_dir, "misc.json")
         with open(misc_path, "w", encoding="utf-8") as f:
@@ -2095,10 +2385,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if os.path.exists(uprice_path):
             up = pl.read_parquet(uprice_path)
             price_col = "_user_avg_price" if "_user_avg_price" in up.columns else "avg_price"
-            self._user_price_df = up.select([
+            select_cols = [
                 pl.col("customer_id").cast(pl.Int32),
                 pl.col(price_col).alias("_user_avg_price").cast(pl.Float32),
-            ])
+            ]
+            if "_user_price_std" in up.columns:
+                select_cols.append(pl.col("_user_price_std").cast(pl.Float32))
+            self._user_price_df = up.select(select_cols)
             self._user_avg_price_map = {}
         else:
             self._user_price_df = None
@@ -2168,6 +2461,11 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._item_season_df = pl.read_parquet(iseason_path) if os.path.exists(iseason_path) else None
         self._user_season_df = pl.read_parquet(useason_path) if os.path.exists(useason_path) else None
         self._user_season_div_df = pl.read_parquet(useason_div_path) if os.path.exists(useason_div_path) else None
+
+        # 用户 index_group 偏好分布
+        uig_path = os.path.join(store_dir, "user_index_dist.parquet")
+        self._user_index_dist_df = pl.read_parquet(uig_path) if os.path.exists(uig_path) else None
+        self._index_group_values = misc.get("index_group_values", [])
 
         # 从 parquet 加载大型 lookup dicts
         at_lookups_path = os.path.join(store_dir, "article_type_lookups.parquet")
