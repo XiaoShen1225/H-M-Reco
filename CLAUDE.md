@@ -14,28 +14,52 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 
 ## 命令
 
+### 核心流水线
+
 | 命令 | 功能 |
 |------|------|
-| `python scripts/run_recall.py` | 运行所有通道召回脚本 |
-| `python scripts/recall_channels/apply_reranker.py` | 通道内 LightGBM 重排 |
+| `python scripts/run_recall.py` | 运行所有通道召回 |
 | `python scripts/fusion.py` | 融合召回缓存构建（8 通道 RRF） |
 | `python scripts/fusion.py --full` | 生产全量融合（范围过滤 + 4 分区 group_by） |
 | `python scripts/rerank_fuse.py` | 重排融合一体化（推荐，替代 apply_reranker + fusion） |
 | `python scripts/prepare_features.py` | 重建 Feature Store |
-| `python scripts/train.py` | 时序隔离训练 LightGBM（验证周前 5 天→训练，后 2 天→验证） |
+| `python scripts/train.py` | 时序隔离训练（验证周前 5 天→训练，后 2 天→验证） |
 | `python scripts/train.py --cv` | 五折时间交叉验证 |
-| `python scripts/predict.py` | 全量 75K 评估 MAP@12 |
+| `python scripts/predict.py` | 全量 75K MAP@12 评估 |
 | `python scripts/predict.py -n 5000 -r 5` | 5K×5 轮采样评估 |
 | `python scripts/predict.py --full` | Kaggle Submission |
+
+### CV 实验
+
+| 命令 | 功能 |
+|------|------|
+| `python scripts/run_cv.py` | 完整 CV：召回+特征+训练+评估 (7 窗口) |
+| `python scripts/run_cv.py -w 0 -n 5000` | 单窗口快速评估 |
+| `python scripts/run_cv.py --joint -n 5000` | 6→1 多窗口联合训练 + 周级分组 |
+| `python scripts/run_cv.py --joint --train-windows 14,7 --eval-windows 0 -n 5000` | 2 窗口联合训练 |
+| `python scripts/run_cv.py --skip-build -w 0 -n 5000` | 仅训练+评估 (复用已有缓存) |
+| `python scripts/run_cv.py --skip-build --joint -n 5000` | 联合训练+评估 (复用已有缓存) |
+| `python scripts/prepare_cv_caches.py` | 预建 7 窗口 CV 缓存 |
+
+### 评估与诊断
+
+| 命令 | 功能 |
+|------|------|
 | `python scripts/eval_channels.py` | 逐通道 Recall@100/300 |
 | `python scripts/eval_channels.py --fusion-only` | 仅融合 Recall@300 |
-| `python scripts/sort_channels.py --full` | 对 8 个原始通道 parquet 按 user_id 排序 |
-| `python scripts/sort_reranked.py` | 对 _reranked.parquet 按 user_id 排序 |
+| `python scripts/validate.py -n 5000 -r 10` | 采样 MAP@12 (10 轮) |
+| `python scripts/validate.py --full` | 全量 MAP@12 |
 | `python scripts/permutation_importance.py -n 3000` | Permutation Importance 特征审计 |
-| `python scripts/run_cv.py` | 完整 CV：时间隔离召回+特征+训练+评估 |
-| `python scripts/run_cv.py -w 14,0 --skip-build` | CV 仅评估 (复用已有缓存) |
-| `python scripts/eval_cv.py -w 7 -n 5000` | CV 窗口评估 (加载已有模型, GT 窗口正确偏移) |
-| `python scripts/eval_cross_window.py -m 7 -e 0 -n 5000 -r 3` | 跨窗口泛化评估 (CV模型→eval数据) |
+
+### 通道与调优
+
+| 命令 | 功能 |
+|------|------|
+| `python scripts/sort_channels.py --full` | 8 通道 parquet 按 user_id 排序 |
+| `python scripts/sort_reranked.py` | _reranked.parquet 按 user_id 排序 |
+| `python scripts/ablate_channels.py` | 通道消融实验 |
+| `python scripts/tune_lgb.py -s 0.1 -t 50` | Optuna LightGBM 超参调优 |
+| `python scripts/tune_recall.py` | 召回通道参数调优 |
 
 ## 规范路由（★）
 
@@ -46,6 +70,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 | 修改数据/缓存/存储/评估脚本 | `docs/rules/data-integrity.md` |
 | 修改热路径/数据处理循环/特征构建 | `docs/rules/performance.md` |
 | 修改通道/特征/训练/融合/实验 | `docs/rules/code-patterns.md` |
+| 评估迭代/对比实验 | `docs/SPECIFICATION.md` §10 |
 | 概念/指标/基线有疑问 | `docs/SPECIFICATION.md` |
 | 规范全貌 | `docs/rules/INDEX.md` |
 
