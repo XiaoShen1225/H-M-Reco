@@ -85,6 +85,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._user_cat_flat_dir = None
         self._user_cat_flat_df = None
         self._user_cat_flat_all = None
+        # 元数据相似度
+        self._user_meta_flat_df = None
+        self._art_meta_df = None
+        self._meta_cols = []
 
         if articles is not None and history is not None:
             self._precompute()
@@ -124,6 +128,9 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         obj._cust_profile_df = None
         obj._user_cat_df = None
         obj._user_cat_flat_df = None
+        obj._user_meta_flat_df = None
+        obj._art_meta_df = None
+        obj._meta_cols = []
         obj._cat_cols = []
         obj._cheap_item_lookup = None
         obj._cheap_user_lookup = None
@@ -155,7 +162,8 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
 
         # 重建 _fs_paths：检查 Feature Store 中存在哪些 Parquet 文件
         _table_names = ["user_stats", "user_feat", "user_price", "fav", "cust_profile",
-                        "user_item_dates", "user_season", "user_season_div", "user_cat"]
+                        "user_item_dates", "user_season", "user_season_div", "user_cat",
+                        "user_meta_flat"]
         if store_dir and os.path.isdir(store_dir):
             for name in _table_names:
                 path = os.path.join(store_dir, f"{name}.parquet")
@@ -747,6 +755,99 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             )
         logger.info(f"    item_median_buyer_age ({_time.time()-t_age:.1f}s)")
 
+        # ── 价格折扣比率: 商品近 1/2/4 周价格 vs 历史均价 ──
+        t_price_disc = _time.time()
+        if "price" in h.columns:
+            ref_dt = max_date
+            price_windows = [
+                ("item_price_last_1w_vs_mean", 7, 0),
+                ("item_price_last_2w_vs_mean", 14, 7),
+                ("item_price_last_4w_vs_mean", 30, 7),
+            ]
+            for feat_name, start_d, end_d in price_windows:
+                hist_cutoff = ref_dt - timedelta(days=start_d)
+                window_start = ref_dt - timedelta(days=start_d)
+                window_end = ref_dt - timedelta(days=end_d) if end_d > 0 else ref_dt
+                # 历史均价：window_start 之前的均价
+                hist_mean = (
+                    h.lazy().filter(pl.col("t_dat") < window_start)
+                    .group_by("article_id")
+                    .agg(pl.col("price").mean().alias("_hist_mean"))
+                )
+                # 窗口内均价
+                window_mean = (
+                    h.lazy()
+                    .filter((pl.col("t_dat") >= window_start) & (pl.col("t_dat") < window_end))
+                    .group_by("article_id")
+                    .agg(pl.col("price").mean().alias("_window_mean"))
+                )
+                ratio_df = (
+                    hist_mean.join(window_mean, on="article_id", how="inner")
+                    .with_columns(
+                        pl.when(pl.col("_hist_mean").fill_null(0) > 0)
+                          .then(pl.col("_window_mean") / pl.col("_hist_mean"))
+                          .otherwise(1.0).cast(pl.Float32).alias(feat_name)
+                    )
+                    .select(["article_id", feat_name])
+                    .collect(streaming=True)
+                )
+                self._item_stats = self._item_stats.join(ratio_df, on="article_id", how="left")
+                self._item_stats = self._item_stats.with_columns(
+                    pl.col(feat_name).fill_null(1.0).cast(pl.Float32)
+                )
+        else:
+            for feat_name in ["item_price_last_1w_vs_mean", "item_price_last_2w_vs_mean", "item_price_last_4w_vs_mean"]:
+                self._item_stats = self._item_stats.with_columns(
+                    pl.lit(1.0).cast(pl.Float32).alias(feat_name)
+                )
+        logger.info(f"    price_discount_ratios ({_time.time()-t_price_disc:.1f}s)")
+
+        # ── 元数据相似度: 5 维属性 × 用户-商品匹配 ──
+        t_meta = _time.time()
+        self._meta_cols = ["product_group_name", "graphical_appearance_name",
+                           "perceived_colour_master_name", "index_group_name", "garment_group_no"]
+        self._meta_cols = [c for c in self._meta_cols if c in self.articles.columns]
+
+        if self._meta_cols and len(h) > 0:
+            art_meta = self.articles.select(
+                ["article_id"] + [pl.col(c).cast(pl.Utf8) for c in self._meta_cols]
+            )
+            flat_parts = []
+            for cat in self._meta_cols:
+                dist = (
+                    h.lazy().select(["customer_id", "article_id"])
+                    .join(art_meta.lazy().select(["article_id", cat]), on="article_id")
+                    .group_by(["customer_id", cat])
+                    .len()
+                    .collect(streaming=True)
+                )
+                totals = dist.group_by("customer_id").agg(pl.col("len").sum().alias("_tot"))
+                dist = dist.join(totals, on="customer_id")
+                dist = dist.with_columns([
+                    pl.lit(cat).alias("cat"),
+                    pl.col(cat).alias("val"),
+                    (pl.col("len").cast(pl.Float32)
+                     / pl.col("_tot").cast(pl.Float32).replace({0.0: 1.0}))
+                    .cast(pl.Float32).alias("prop"),
+                ]).select(["customer_id", "cat", "val", "prop"])
+                flat_parts.append(dist)
+            self._user_meta_flat_df = pl.concat(flat_parts).with_columns(
+                pl.col("customer_id").cast(pl.Int32)
+            )
+            # 立即写入磁盘并释放内存，避免 save_precomputed 阶段 OOM
+            if self._store_dir:
+                self._ensure_store_dir()
+                self._write_sorted_parquet(
+                    self._user_meta_flat_df, "user_meta_flat", "customer_id")
+                self._user_meta_flat_df = None
+            self._art_meta_df = art_meta.select(
+                ["article_id"] + [pl.col(c).alias(f"_art_{c}") for c in self._meta_cols]
+            ).with_columns(pl.col("article_id").cast(pl.Int32))
+        else:
+            self._user_meta_flat_df = None
+            self._art_meta_df = None
+        logger.info(f"    metadata_similarity ({_time.time()-t_meta:.1f}s)")
+
         logger.info(f"    用户侧新特征 ({_time.time()-t_new:.1f}s)")
 
         # ── 复购数据: 直接构建 DataFrame，跳过中间 dict（节省 5-8 GB）──
@@ -1223,6 +1324,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "price_deviation_std", "sales_channel_similarity",
             "age_deviation_from_median", "gender_propensity",
         ])
+        # 元数据相似度 (5 维度 + overall)
+        for cat in self._meta_cols:
+            names.append(f"meta_sim_{cat}")
+        names.append("overall_metadata_similarity")
         names += sorted(self._recall_feature_names)
         # 视觉特征始终包含 — 模型训练时有，无视觉服务时填零
         names += sorted(["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"])
@@ -1292,10 +1397,12 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             ("user_season_div", self._user_season_div_df, "customer_id"),
             ("user_cat", self._user_cat_df, "customer_id"),
             ("user_index_dist", self._user_index_dist_df, "customer_id"),
+            ("user_meta_flat", self._user_meta_flat_df, "customer_id"),
         ]
 
         for name, df, key_col in tables:
-            if df is not None and len(df) > 0:
+            if df is not None and len(df) > 0 \
+                    and name not in self._fs_paths:  # 已在 _precompute 写入
                 self._write_sorted_parquet(df, name, key_col)
 
         # 释放内存中的大表
@@ -1310,6 +1417,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._user_cat_df = None
         self._user_cat_flat_df = None
         self._user_index_dist_df = None
+        self._user_meta_flat_df = None
 
     # ── sklearn 接口 ──────────────────────────────────────
 
@@ -1338,6 +1446,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "user_season_div": "_user_season_div_df",
             "user_cat": "_user_cat_df",
             "user_index_dist": "_user_index_dist_df",
+            "user_meta": "_user_meta_flat_df",
         }
         df = getattr(self, attr_map.get(name, ""), None)
         if df is not None and batch_user_ids:
@@ -1967,6 +2076,54 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 pl.lit(0.0).cast(pl.Float32).alias("gender_propensity")
             )
 
+        # ── 元数据相似度: 5 维度 × 用户偏好·商品属性匹配 ──
+        # 用用户历史中该属性值的购买比例 prop 作为相似度
+        _meta_computed_cats = set()
+        if self._user_meta_flat_df is not None and self._meta_cols \
+                and self._art_meta_df is not None:
+            user_meta_batch = self._get_user_table("user_meta", batch_user_ids)
+            if user_meta_batch is not None:
+                art_cols = [f"_art_{c}" for c in self._meta_cols
+                           if f"_art_{c}" in self._art_meta_df.columns]
+                if art_cols:
+                    pairs_lazy = pairs_lazy.join(
+                        self._art_meta_df.lazy().select(["article_id"] + art_cols),
+                        on="article_id", how="left")
+                for cat in self._meta_cols:
+                    art_col = f"_art_{cat}"
+                    if art_col not in art_cols:
+                        continue
+                    umeta_cat = user_meta_batch.filter(pl.col("cat") == cat)
+                    if len(umeta_cat) == 0:
+                        continue
+                    pairs_lazy = pairs_lazy.join(
+                        umeta_cat.lazy().select([
+                            pl.col("customer_id"),
+                            pl.col("val"),
+                            pl.col("prop").alias(f"meta_sim_{cat}"),
+                        ]),
+                        left_on=["customer_id", art_col],
+                        right_on=["customer_id", "val"],
+                        how="left",
+                    ).drop("val")
+                    _meta_computed_cats.add(cat)
+                if art_cols:
+                    pairs_lazy = pairs_lazy.drop(art_cols)
+                if _meta_computed_cats:
+                    sim_cols = [f"meta_sim_{cat}" for cat in _meta_computed_cats]
+                    pairs_lazy = pairs_lazy.with_columns(
+                        pl.sum_horizontal([pl.col(c).fill_null(0.0) for c in sim_cols])
+                        .cast(pl.Float32).alias("overall_metadata_similarity"))
+            del user_meta_batch
+        # 填充缺失的 meta_sim 列为零
+        for cat in self._meta_cols:
+            if cat not in _meta_computed_cats:
+                pairs_lazy = pairs_lazy.with_columns(
+                    pl.lit(0.0).cast(pl.Float32).alias(f"meta_sim_{cat}"))
+        if not _meta_computed_cats:
+            pairs_lazy = pairs_lazy.with_columns(
+                pl.lit(0.0).cast(pl.Float32).alias("overall_metadata_similarity"))
+
         # ── 季节特征 ──
         if self._season_features.get("enabled"):
             pairs_lazy = pairs_lazy.join(
@@ -2285,6 +2442,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _write(self._user_season_div_df, "user_season_div.parquet")
         _write(self._user_cat_df, "user_cat.parquet")
         _write(self._user_index_dist_df, "user_index_dist.parquet")
+        _write(self._art_meta_df, "art_meta.parquet")
 
         # 展平 user_cat → (customer_id, cat_col, cat_value, cnt) 供 hash join 加速
         if self._user_cat_df is not None and self._cat_cols:
@@ -2318,6 +2476,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "current_season": self._current_season,
             "cat_cols": self._cat_cols,
             "index_group_values": getattr(self, "_index_group_values", []),
+            "meta_cols": getattr(self, "_meta_cols", []),
         }
         misc_path = os.path.join(store_dir, "misc.json")
         with open(misc_path, "w", encoding="utf-8") as f:
@@ -2466,6 +2625,13 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         uig_path = os.path.join(store_dir, "user_index_dist.parquet")
         self._user_index_dist_df = pl.read_parquet(uig_path) if os.path.exists(uig_path) else None
         self._index_group_values = misc.get("index_group_values", [])
+
+        # 元数据相似度
+        art_meta_path = os.path.join(store_dir, "art_meta.parquet")
+        self._art_meta_df = pl.read_parquet(art_meta_path) if os.path.exists(art_meta_path) else None
+        self._meta_cols = misc.get("meta_cols", [])
+        # _user_meta_flat_df 通过 _get_user_table("user_meta") 按 batch 谓词下推加载，
+        # 不从内存全量加载
 
         # 从 parquet 加载大型 lookup dicts
         at_lookups_path = os.path.join(store_dir, "article_type_lookups.parquet")
