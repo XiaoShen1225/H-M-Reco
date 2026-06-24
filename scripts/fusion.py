@@ -292,7 +292,8 @@ def main():
         from hm_recommender.data import TransactionCleaner
         from hm_recommender.evaluation import ground_truth_from_transactions, recall_at_k
 
-        valid = transactions.filter(pl.col("t_dat") >= valid_start)
+        valid = transactions.filter(
+            (pl.col("t_dat") >= valid_start) & (pl.col("t_dat") <= max_date))
         tc = TransactionCleaner()
         tc.fit(transactions.filter(pl.col("t_dat") < valid_start))
         valid_clean = tc.transform(valid, filter_price=False)

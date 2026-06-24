@@ -33,8 +33,10 @@ if __name__ == "__main__":
         print(f"[{CHANNEL}] 加载通道状态缓存: {state_dir}")
         ch = CooccurrenceRecall.from_cache(state_dir, user_index=user_idx)
     else:
+        from hm_recommender.config import OUTPUT_DIR
+        import pathlib
         visual_svc = get_visual_service(
-            get_cache_dirs(full=args.full)["cache_dir"], backbone=VISUAL_BACKBONE)
+            str(pathlib.Path(OUTPUT_DIR) / "cache"), backbone=VISUAL_BACKBONE)
         ch = CooccurrenceRecall(articles, history_clean, user_index=user_idx,
                                 visual_sim_service=visual_svc,
                                 time_weight_lambda=lam)

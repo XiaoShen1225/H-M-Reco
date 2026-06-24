@@ -16,18 +16,15 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 
 ### 核心流水线
 
-| 命令 | 功能 |
-|------|------|
-| `python scripts/run_recall.py` | 运行所有通道召回 |
-| `python scripts/fusion.py` | 融合召回缓存构建（8 通道 RRF） |
-| `python scripts/fusion.py --full` | 生产全量融合（范围过滤 + 4 分区 group_by） |
-| `python scripts/rerank_fuse.py` | 重排融合一体化（推荐，替代 apply_reranker + fusion） |
-| `python scripts/prepare_features.py` | 重建 Feature Store |
-| `python scripts/train.py` | 时序隔离训练（验证周前 5 天→训练，后 2 天→验证） |
-| `python scripts/train.py --cv` | 五折时间交叉验证 |
-| `python scripts/predict.py` | 全量 75K MAP@12 评估 |
-| `python scripts/predict.py -n 5000 -r 5` | 5K×5 轮采样评估 |
-| `python scripts/predict.py --full` | Kaggle Submission |
+| 阶段 | 命令 | 功能 |
+|------|------|------|
+| P1 | `python scripts/run_recall.py` | 8 通道召回 + RRF 融合 → `recall_cands.parquet` |
+| P1b | `python scripts/fusion.py` | 仅重新融合（通道不变、仅调权重时用） |
+| P2 | `python scripts/prepare_features.py` | 重建 Feature Store → `features/` |
+| P3 | `python scripts/train.py` | 时序隔离训练 → `lgb_model.txt` |
+| P4 | `python scripts/predict.py -n 5000 -r 5` | 采样评估 MAP@12 (Tier 1) |
+| P4 | `python scripts/predict.py` | 全量 75K MAP@12 评估 |
+| P4 | `python scripts/predict.py --full` | Kaggle Submission |
 
 ### CV 实验
 
@@ -39,7 +36,7 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | `python scripts/run_cv.py --joint --train-windows 14,7 --eval-windows 0 -n 5000` | 2 窗口联合训练 |
 | `python scripts/run_cv.py --skip-build -w 0 -n 5000` | 仅训练+评估 (复用已有缓存) |
 | `python scripts/run_cv.py --skip-build --joint -n 5000` | 联合训练+评估 (复用已有缓存) |
-| `python scripts/prepare_cv_caches.py` | 预建 7 窗口 CV 缓存 |
+
 
 ### 评估与诊断
 
@@ -56,7 +53,6 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 | 命令 | 功能 |
 |------|------|
 | `python scripts/sort_channels.py --full` | 8 通道 parquet 按 user_id 排序 |
-| `python scripts/sort_reranked.py` | _reranked.parquet 按 user_id 排序 |
 | `python scripts/ablate_channels.py` | 通道消融实验 |
 | `python scripts/tune_lgb.py -s 0.1 -t 50` | Optuna LightGBM 超参调优 |
 | `python scripts/tune_recall.py` | 召回通道参数调优 |
@@ -92,23 +88,23 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 
 - **R001-R005 (数据完整性)**：双缓存隔离，eval 禁 full=True，cache_full 白名单，通道变更后 MUST 重建缓存，recall_meta.parquet MUST 含真实通道来源 → `docs/rules/data-integrity.md`
 - **R101-R117 (性能)**：峰值 ≤12GB, chunk_users=15000, 全链路 Int32, 禁止 streaming=True/大列 to_list/全量 join 后分批/dict 存 137 万用户/list-of-tuples 构建 DF/累积 chunk/iter_rows 转全量 dict/list.eval cast, Parquet MUST 按查询键排序 (R115), 融合范围过滤替代 is_in (R116), RRF 禁止单次 group_by 100M+ 行 (R117) → `docs/rules/performance.md`
-- **R201, R205-R208 (编码模式)**：通道定义唯一来源 `experiment.py`, 实验结果 MUST 留档 `docs/RESULTS.md`, user_id 全管线 Int32, 训练验证 MUST 时序切分（禁止随机切分，验证周前 5 天→训练，后 2 天→验证）, predict/train MUST 偏移 GT 窗口兼容 CV 缓存 → `docs/rules/code-patterns.md`
+- **R201, R205-R208 (编码模式)**：通道定义唯一来源 `experiment.py`, 实验结果 MUST 留档 `docs/RESULTS.md`, user_id 全管线 Int32, 训练验证 MUST 时序切分（禁止随机切分，验证周前 5 天→训练，后 2 天→验证）, predict/train MUST 偏移 GT 窗口兼容 CV 缓存；LGB 参数 MUST 从 config.py LGB_PARAMS 统一读取 → `docs/rules/code-patterns.md`
 
 ## 验证门禁
 
 ```bash
 # 缓存完整性
-ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence,item2vec,complement}.parquet
+ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence}.parquet
 
 # 通道导入 + 仅 8 个活跃通道
-python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['complement','cooccurrence','item2vec','price_range','profile','repurchase','rule','trending']; print('OK')"
+python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['cooccurrence','price_range','profile','repurchase','rule','trending']; print('OK')"
 
 # 缓存隔离 (eval 脚本不得引用 cache_full)
-grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py scripts/feat_shap_audit.py scripts/recall_channels/rerank_eval.py
+grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py
 # 必须返回空
 
 # eval 脚本 full=True 检查
-grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py scripts/ab_sample.py
+grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py
 # 必须返回空
 
 # 逐通道 Recall → 采样 MAP@12 → 全量 MAP@12

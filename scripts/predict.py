@@ -22,11 +22,13 @@ from hm_recommender.config import (
     VISUAL_BACKBONE,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
+from hm_recommender.data.loader import convert_customer_ids
 from hm_recommender.recall.user_index import UserIndex
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
+from hm_recommender.evaluation.cv_utils import PerWindowFusion, load_feature_builder, load_user_id_map
 
 
 def main():
@@ -54,19 +56,11 @@ def main():
     t0 = time.time()
     articles, customers, transactions = load_data()
 
-    # 加载 int32→string 映射 (由 _base.py prepare_data 或 prepare_features.py 产出)
-    import json
-    MAP_PATH = os.path.join(cache_dirs["channel_cache_dir"], "user_id_map.json")
-    if not os.path.exists(MAP_PATH):
-        print("错误: 未找到 user_id_map.json，请先运行 run_recall.py")
-        sys.exit(1)
-    with open(MAP_PATH) as f:
-        int_to_str = json.load(f)
-    str_to_int = {v: int(k) for k, v in int_to_str.items()}
-    print(f"  user_id 映射: {len(int_to_str):,} 条目")
+    # 加载用户 ID 映射
+    str_to_int = load_user_id_map(cache_dirs["channel_cache_dir"], feat_store_dir)
+    int_to_str = {v: k for k, v in str_to_int.items()}
 
-    # ── customer_id Utf8→Int32 (与 _base.py prepare_data 保持一致) ──
-    from hm_recommender.data.loader import convert_customer_ids
+    # ── customer_id Utf8→Int32 ──
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
     from datetime import timedelta
@@ -85,101 +79,16 @@ def main():
     del history  # 释放未清洗的历史表
 
     print("加载 Feature Store ...")
-    feat_builder = FeatureBuilder.from_cache(feat_store_dir, a_clean, c_clean, h_clean)
+    feat_builder = load_feature_builder(feat_store_dir, a_clean, c_clean, h_clean)
 
-    # ── 预加载常用 Feature Store 表到内存 (消除每 chunk parquet 扫描) ──
-    _t_fs = time.time()
-    # 已在内存但 _get_user_table 优先走 _fs_paths → parquet 的表：清除路径走内存过滤
-    for _name in ["user_feat", "user_price", "fav", "cust_profile", "user_season", "user_season_div"]:
-        feat_builder._fs_paths.pop(_name, None)
-    # user_item_dates 未在 load_precomputed 中加载，需显式加载 (123 MB)
-    _uidt_path = os.path.join(feat_store_dir, "user_item_dates.parquet")
-    if os.path.exists(_uidt_path) and feat_builder._user_item_dates_df is None:
-        feat_builder._user_item_dates_df = pl.read_parquet(_uidt_path)
-        feat_builder._fs_paths.pop("user_item_dates", None)
-    # user_cat_flat 预加载到内存 (145 MB, 消除每 chunk 8 个品类 parquet 扫描)
-    if feat_builder._user_cat_flat_dir is not None:
-        _cat_dfs = []
-        for _cat in feat_builder._cat_cols:
-            _cat_path = os.path.join(feat_builder._user_cat_flat_dir, f"{_cat}.parquet")
-            if os.path.exists(_cat_path):
-                _cat_dfs.append(pl.read_parquet(_cat_path).with_columns(pl.lit(_cat).alias("cat_col")))
-        if _cat_dfs:
-            feat_builder._user_cat_flat_all = pl.concat(_cat_dfs)
-        feat_builder._user_cat_flat_dir = None  # 禁用 parquet 扫描路径
-    else:
-        feat_builder._user_cat_flat_all = None
-    print(f"  Feature Store 表预加载完成 ({time.time()-_t_fs:.1f}s)", flush=True)
-
-    # 先建 UserIndex (从 h_clean 复制数据)，再提取冷启动兜底 trending
-    user_idx = UserIndex(h_clean)
+    # 冷启动兜底 trending
     global_trending = (
         h_clean["article_id"].value_counts().head(12)["article_id"].to_list()
     )
-    # 立即释放清洗中间表 (~800 MB)，降低后续 visual 加载的峰值内存
     del h_clean, a_clean, c_clean
 
-    from hm_recommender.recall.visual_sim import get_visual_service
-    visual_svc = get_visual_service(
-        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
-    feat_builder._visual_sim = visual_svc
-    feat_builder._user_index = user_idx
-    feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
-    feat_builder.feature_names_ = feat_builder._build_feature_names()
-
     print("加载预计算融合缓存 ...", flush=True)
-    # 直接用 fusion.py 产出的 recall_cands.parquet + recall_meta.parquet
-    # 避免从 8 个通道 parquet 重新实时融合，节省内存和时间
-    cands_path = os.path.join(rec_cache_dir, "recall_cands.parquet")
-    meta_path = os.path.join(rec_cache_dir, "recall_meta.parquet")
-
-    class PrecomputedFusion:
-        def __init__(self, cands_path, meta_path, item_pop=None):
-            self._cands_lazy = pl.scan_parquet(cands_path)
-            meta_exists = pathlib.Path(meta_path).exists()
-            self._meta_lazy = pl.scan_parquet(meta_path) if meta_exists else None
-            self._item_pop = item_pop or []
-            print("    融合缓存就绪 (惰性扫描, 零内存驻留)", flush=True)
-
-        def recall_channels_separately(self, user_ids, parallel=False):
-            return {}
-
-        def fuse_channel_results(self, channel_results, user_ids):
-            uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
-            filtered = self._cands_lazy.filter(
-                (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
-            ).collect()
-            chunk_set = set(int(u) for u in user_ids)
-            result = {}
-            for row in filtered.iter_rows(named=True):
-                uid = int(row["customer_id"])
-                if uid in chunk_set:
-                    result[uid] = [int(a) for a in row["article_ids"]]
-            for uid in user_ids:
-                uid_int = int(uid)
-                if uid_int not in result:
-                    result[uid_int] = []
-            return result
-
-        def get_all_recall_meta(self, user_ids):
-            if self._meta_lazy is None:
-                return {}
-            uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
-            filtered = self._meta_lazy.filter(
-                (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
-            ).collect()
-            chunk_set = set(int(u) for u in user_ids)
-            result = {}
-            for row in filtered.iter_rows(named=True):
-                uid = int(row["customer_id"])
-                if uid in chunk_set:
-                    aid = int(row["article_id"])
-                    result.setdefault(uid, {})[aid] = {
-                        "channel": row["channel"], "rank": int(row["rank"]),
-                    }
-            return result
-
-    fusion = PrecomputedFusion(cands_path, meta_path, item_pop=global_trending)
+    fusion = PerWindowFusion(rec_cache_dir, item_pop=global_trending)
 
     print("加载模型 ...", flush=True)
     ranker = LGBMRanker()

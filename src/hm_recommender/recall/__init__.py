@@ -14,7 +14,6 @@ from .profile import UserProfileRecall
 from .repurchase import RepurchaseRecall
 from .item_attribute import ItemAttributeRecall
 from .trending import TrendingRecall
-from .complement import ComplementRecall
 from .geo import GeoBasedRecall
 from .fusion import MultiRecallFusion, CachedChannel, get_popular_items
 
@@ -22,14 +21,13 @@ __all__ = [
     "AbstractRecallChannel", "UserIndex", "CandidateGenerator",
     "PriceRangeRecall", "GlobalHotRecall", "UserProfileRecall",
     "RepurchaseRecall", "ItemAttributeRecall", "TrendingRecall",
-    "ComplementRecall", "GeoBasedRecall",
+    "GeoBasedRecall",
     "MultiRecallFusion", "CachedChannel", "get_popular_items",
 ]
 
 # 以下通道依赖重型第三方库，导入失败时仅警告，不阻止模块加载
 _heavy = {
     "cooccurrence": ("CooccurrenceRecall", "numba"),
-    "item2vec": ("Item2VecRecall", "gensim"),
     "als": ("ALSRecall", "implicit"),
     "two_tower": ("TwoTowerRecall", "torch"),
     "content": ("ContentBasedRecall", "sentence_transformers"),

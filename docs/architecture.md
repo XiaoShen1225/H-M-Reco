@@ -36,7 +36,7 @@ H&M/
 │   ├── prepare_features.py                # 特征构建入口
 │   ├── train.py                           # 模型训练入口（支持 5 折 CV）
 │   ├── predict.py                         # 预测 / 提交生成
-│   ├── evaluate.py                        # 端到端评估
+
 │   ├── eval_channels.py                   # 逐通道 Recall 评估
 │   ├── tune_recall.py                     # Optuna 调参（budget + weight）
 │   ├── sort_channels.py                   # 对原始通道 parquet 按 user_id 排序
@@ -121,7 +121,7 @@ H&M/
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-- `eval_channels.py`、`tune_recall.py`、`evaluate.py` → **必须** `full=False`
+- `eval_channels.py`、`tune_recall.py` → **必须** `full=False`
 - `predict.py --full`、`run_recall.py --full` → `full=True`
 - 修改通道代码后 → 要先重建 **eval** 缓存再评估，不要用 full 缓存凑合
 
@@ -307,55 +307,63 @@ Phase 3: 合并所有临时 per-chunk 分片 → 写入 recall_cands.parquet + r
 
 | 脚本 | 用途 | 模式要求 |
 |------|------|----------|
-| `run_recall.py` | 构建融合召回 + 写入缓存 | `--full` 开关控制 |
-| `fusion.py` | 从通道 parquet RRF 融合 | `--full` 开启范围过滤+分区 |
-| `rerank_fuse.py` | 重排+融合一体化（推荐） | 支持采样和全量 |
-| `prepare_features.py` | 预计算特征 → Feature Store | 自动检测 |
-| `train.py` | 训练 LGBMRanker | 支持 `--cv` 5 折交叉验证 |
+| `run_recall.py` | 批量构建 8 通道召回 + 融合缓存 | `--full` 开关控制 |
+| `fusion.py` | 从通道 parquet RRF 融合 (独立) | `--full` 开启范围过滤+分区 |
+| `rerank_fuse.py` | 重排+融合一体化（推荐） | 支持 `--full` 和采样 |
+| `prepare_features.py` | 预计算特征 → Feature Store | `--full` 开关控制 |
+| `train.py` | 时序隔离训练 LGBMRanker | eval 缓存（禁止 full） |
 | `predict.py` | 生成预测 | `--full` 切换提交/评估 |
-| `evaluate.py` | 端到端评估 MAP@12 | **eval 模式** |
-| `eval_channels.py` | 逐通道 Recall@K | **eval 模式**（禁止 full） |
-| `tune_recall.py` | Optuna 调参 budget+weight | **eval 模式**（禁止 full） |
-| `sort_channels.py` | 对原始通道 parquet 排序 | `--full` 开关控制 |
-| `sort_reranked.py` | 对 _reranked.parquet 排序 | 操作 eval 缓存 |
+| `eval_channels.py` | 逐通道 Recall@K | eval 模式（禁止 full） |
+| `tune_recall.py` | Optuna 调参 recall budget+weight | eval 模式（禁止 full） |
+| `tune_lgb.py` | Optuna 调参 LightGBM 超参 | eval 模式 |
+| `validate.py` | 采样/全量 MAP@12 验证 | eval 模式 |
+| `run_cv.py` | 完整 CV (单窗口 或 --joint 多窗口联合训练) | eval 模式 |
+| `prepare_cv_caches.py` | 预建 7 窗口 CV Feature Store | eval 模式 |
+| `eval_cv.py` | CV 窗口评估 (GT 偏移) | eval 模式 |
+| `eval_cross_window.py` | 跨窗口泛化评估 | eval 模式 |
+| `sort_channels.py` | 对原始通道 parquet 按 user_id 排序 | `--full` 开关控制 |
+| `sort_reranked.py` | 对 _reranked.parquet 按 user_id 排序 | eval 缓存 |
 | `recall_channels/recall_*.py` | 生成单通道缓存 | `--full` 开关控制 |
 
 ---
 
 ## 9. 工作流
 
+完整工作流规范见 `SPECIFICATION.md` §3。以下为架构视角的摘要。
+
 ### 日常实验流程
 
 ```bash
-# 1. 构建/更新 eval 模式通道缓存
-python scripts/recall_channels/recall_rule.py
-python scripts/recall_channels/recall_cooccurrence.py
-# ... 全部 8 个启用通道
+# 1. 构建/更新 eval 模式通道缓存 (或用 run_recall.py 批量构建)
+python scripts/run_recall.py
 
-# 2. 评估各通道
-python scripts/eval_channels.py
+# 2. 训练通道内重排器 + 应用
+python scripts/recall_channels/rerank_eval.py -c rule
+python scripts/recall_channels/rerank_eval.py -c trending
+# ... 逐通道训练（profile 除外，共 7 个）
 
-# 3. 训练通道内重排器
-python scripts/recall_channels/rerank_eval.py --channel rule
-# ... 逐通道训练（profile 除外）
+# 3. 重排 + RRF 融合一体化
+python scripts/rerank_fuse.py
 
-# 4. 调参
-python scripts/tune_recall.py
+# 4. 评估融合召回
+python scripts/eval_channels.py --fusion-only
 
-# 5. 更新 experiment.py 中的 budget/weight
+# 5. 构建特征 + 训练 + 评估
+python scripts/prepare_features.py
+python scripts/train.py
+python scripts/predict.py -n 5000 -r 5
 
-# 6. 端到端评估
-python scripts/evaluate.py
+# 6. 留档
+# 编辑 docs/RESULTS.md
 ```
 
 ### 生产提交流程
 
 ```bash
 # 1. 构建 full 模式通道缓存
-python scripts/recall_channels/recall_rule.py --full
-# ... 全部 8 个启用通道
+python scripts/run_recall.py --full
 
-# 1a. 对原始通道 parquet 排序（如需）
+# 1a. 排序优化
 python scripts/sort_channels.py --full
 
 # 2. 通道内重排 + RRF 融合一体化
@@ -364,9 +372,24 @@ python scripts/rerank_fuse.py --full
 # 3. 构建特征
 python scripts/prepare_features.py --full
 
-# 4. 训练模型
-python scripts/train.py --full
+# 4. 训练模型 (时序隔离，仅用 eval 缓存)
+python scripts/train.py
 
 # 5. 生成提交
 python scripts/predict.py --full
 ```
+
+### 多窗口联合训练 (新增)
+
+```bash
+# 预建 7 窗口 Feature Store
+python scripts/prepare_cv_caches.py
+
+# 6 窗口联合训练 → 窗口 0 评估 (周级分组)
+python scripts/run_cv.py --joint -n 5000
+
+# 自定义训练/评估窗口
+python scripts/run_cv.py --joint --train-windows 42,35,28,21,14,7 --eval-windows 0 -n 5000
+```
+
+周级分组：训练窗口的 `customer_id` 追加 `_w{cutoff}` 后缀，同一用户跨周进入独立 LambdaRank query group。

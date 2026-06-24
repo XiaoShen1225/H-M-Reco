@@ -242,7 +242,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
     MAX_PAIRS_PER_CHUNK = 6_000_000  # 20K users × 300 candidates, 减少扫盘次数
     MIN_CHUNK_USERS = 500
     MAX_CHUNK_USERS = 30000
-    EST_PAIRS_PER_USER = 300  # RECALL_CANDIDATE_LIMIT=300
+    EST_PAIRS_PER_USER = 500  # RECALL_CANDIDATE_LIMIT=500
 
     try:
         import psutil
@@ -250,7 +250,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         if avail_gb < 4:
             MAX_PAIRS_PER_CHUNK = 1_500_000
             MIN_CHUNK_USERS = 500
-            EST_PAIRS_PER_USER = 300
+            EST_PAIRS_PER_USER = 500
     except ImportError:
         pass
 
@@ -467,6 +467,14 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
     articles, customers, transactions = load_data(sample_frac=sample_frac)
     transactions = transactions.sort("t_dat")
 
+    # ── customer_id Utf8→Int32（UserIndex + 下游通道统一要求 Int32）──
+    from .data.loader import build_user_id_mapping, convert_customer_ids
+    cv_base = pathlib.Path(OUTPUT_DIR) / "cache"
+    cv_base.mkdir(parents=True, exist_ok=True)
+    int_to_str, str_to_int = build_user_id_mapping(customers, save_dir=str(cv_base))
+    customers = convert_customer_ids(customers, str_to_int)
+    transactions = convert_customer_ids(transactions, str_to_int)
+
     # ── 静态清洗：customers/articles 不随 fold 变化，计算一次复用 ──
     cust_cleaner = CustomerCleaner()
     art_cleaner = ArticleCleaner()
@@ -519,11 +527,12 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
 
         # ── 阶段 1: FeatureBuilder 先建（峰值内存隔离）──
         t_fb = time.time()
+        fold_feat_dir = str(pathlib.Path(OUTPUT_DIR) / "cache" / f"cv_fold{fold+1}" / "features")
         with memory_tracker("feature_building", enable_tracemalloc=False):
             visual_svc = get_visual_service(
                 get_cache_dirs(full=False)["cache_dir"], backbone=VISUAL_BACKBONE)
             feat_builder = FeatureBuilder(articles_clean, customers_clean, history_clean,
-                                          store_dir=FEAT_STORE_DIR,
+                                          store_dir=fold_feat_dir,
                                           visual_sim_service=visual_svc,
                                           user_index=user_idx)
         logger.info(f"  FeatureBuilder: {time.time()-t_fb:.1f}s")
@@ -538,15 +547,18 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
         gt = ground_truth_from_transactions(valid_clean)
         valid_users = list(gt.keys())
 
-        # ── 召回缓存（fold 感知，必须预建）──
+        # ── 召回缓存：本折自行构建 + 保存 ──
         import pathlib
-        fold_cache_dir = str(pathlib.Path(RECALL_CACHE_DIR) / f"cv_fold{fold+1}")
-        assert MultiRecallFusion.recall_cache_exists(fold_cache_dir), \
-            f"召回缓存不存在: {fold_cache_dir}\n请先运行: python scripts/run_recall.py"
-        logger.info(f"  召回缓存命中: {fold_cache_dir}")
+        fold_cache_dir = str(pathlib.Path(OUTPUT_DIR) / "cache" / f"cv_fold{fold+1}" / "recall")
+        if not MultiRecallFusion.recall_cache_exists(fold_cache_dir):
+            t_save = time.time()
+            fusion.save_recall_cache(valid_users, fold_cache_dir)
+            logger.info(f"  召回缓存已保存: {fold_cache_dir} ({time.time()-t_save:.0f}s)")
         cands_lazy, meta_lazy = MultiRecallFusion.scan_recall_cache(fold_cache_dir)
-        # recall 计算：直接传 Polars DataFrame，免去中间 dict
-        cands_for_recall = cands_lazy.collect()
+        # recall 计算
+        cands_for_recall = {}
+        for row in cands_lazy.collect().iter_rows():
+            cands_for_recall[int(row[0])] = [int(a) for a in row[1]]
         recall_100 = recall_at_k(gt, cands_for_recall, k=100)
         recall_300 = recall_at_k(gt, cands_for_recall, k=300)
         recall_500 = recall_at_k(gt, cands_for_recall, k=500)
@@ -755,18 +767,38 @@ def generate_submission(articles: pl.DataFrame, customers: pl.DataFrame, transac
     # 使用 lazy scan 避免一次性加载全量 dict（节省 ~4.3GB 峰值）
     cands_lazy, meta_lazy = MultiRecallFusion.scan_recall_cache(sub_cache_dir)
 
+    # ── 时序标签切分: 验证周前 75% 天数 → 训练，后 25% → 验证 ──
+    valid_dates = sorted(valid["t_dat"].unique().to_list())
+    n_val_dates = len(valid_dates)
+    if n_val_dates >= 2:
+        split_idx = max(1, int(n_val_dates * 0.75))
+        split_date = valid_dates[split_idx - 1]
+        v_train = v_clean.filter(pl.col("t_dat") <= split_date)
+        v_val = v_clean.filter(pl.col("t_dat") > split_date)
+        logger.info(f"  时序标签切分: train≤{split_date}, val>{split_date} "
+                    f"(train_tx={len(v_train):,}, val_tx={len(v_val):,})")
+    else:
+        v_train = v_clean
+        v_val = None
+
     logger.info("  构造训练样本 + 训练 LightGBM...")
-    sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
-    samples = sample_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy, chunk_users=TRAIN_CHUNK_USERS)
-    train_df, valid_df = _simple_holdout_split(samples, valid)
-    del samples
-    gc.collect()
+    train_builder = TrainingSampleBuilder(fusion, feat_builder, v_train)
+    train_df = train_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy,
+                                   chunk_users=TRAIN_CHUNK_USERS)
+    if v_val is not None:
+        val_builder = TrainingSampleBuilder(fusion, feat_builder, v_val)
+        valid_df = val_builder.build(cands_lazy=cands_lazy, meta_lazy=meta_lazy,
+                                     chunk_users=TRAIN_CHUNK_USERS)
+    else:
+        valid_df = None
 
     ranker = LGBMRanker()
     eval_info = ranker.fit(train_df, valid_df)
     logger.info(f"  NDCG@12: {eval_info.get('valid_ndcg', 0):.4f}, "
           f"best_iter={eval_info.get('best_iteration', '?')}")
-    del train_df, valid_df
+    del train_df, valid_df, v_train
+    if v_val is not None:
+        del v_val
 
     # ── 导出 ONNX + 加载加速推理 ──
     onnx_path = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.onnx")

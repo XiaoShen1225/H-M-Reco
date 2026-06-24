@@ -129,14 +129,16 @@ def main():
             "objective": "lambdarank",
             "metric": ["ndcg", "map"],
             "boosting": "gbdt",
-            "num_leaves": trial.suggest_int("num_leaves", 15, 127),
+            "num_leaves": trial.suggest_int("num_leaves", 15, 63),
+            "max_depth": trial.suggest_int("max_depth", 3, 10),
             "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.15, log=True),
             "feature_fraction": trial.suggest_float("feature_fraction", 0.5, 1.0),
             "bagging_fraction": trial.suggest_float("bagging_fraction", 0.5, 1.0),
             "bagging_freq": trial.suggest_int("bagging_freq", 1, 10),
             "min_data_in_leaf": trial.suggest_int("min_data_in_leaf", 20, 500, log=True),
+            "min_child_weight": trial.suggest_float("min_child_weight", 1.0, 500.0, log=True),
             "lambda_l1": trial.suggest_float("lambda_l1", 1e-8, 10.0, log=True),
-            "lambda_l2": trial.suggest_float("lambda_l2", 1e-8, 10.0, log=True),
+            "lambda_l2": trial.suggest_float("lambda_l2", 1e-8, 100.0, log=True),
             "min_sum_hessian_in_leaf": trial.suggest_float("min_sum_hessian_in_leaf", 1e-6, 1.0, log=True),
             "lambdarank_truncation_level": trial.suggest_int("lambdarank_truncation_level", 10, 50),
             "feature_pre_filter": False,
@@ -196,10 +198,10 @@ def main():
     print(f"      \"objective\": \"lambdarank\",")
     print(f"      \"metric\": [\"ndcg\", \"map\"],")
     print(f"      \"boosting\": \"gbdt\",")
-    for k in ["num_leaves", "learning_rate", "feature_fraction",
+    for k in ["num_leaves", "max_depth", "learning_rate", "feature_fraction",
                "bagging_fraction", "bagging_freq", "min_data_in_leaf",
-               "lambda_l1", "lambda_l2", "min_sum_hessian_in_leaf",
-               "lambdarank_truncation_level"]:
+               "min_child_weight", "lambda_l1", "lambda_l2",
+               "min_sum_hessian_in_leaf", "lambdarank_truncation_level"]:
         v = best.params[k]
         if isinstance(v, float):
             print(f"      \"{k}\": {v:.5g},")

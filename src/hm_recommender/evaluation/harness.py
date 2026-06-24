@@ -42,9 +42,14 @@ class EvalHarness:
 
         # GT 构建
         self.md = self.trans["t_dat"].max()
+        # HM_CV_CUTOFF_DAYS: CV 滑动窗口 max_date 前移
+        _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
+        if _cv_cutoff is not None and not full:
+            self.md = self.md - timedelta(days=int(_cv_cutoff))
         self.v_start = self.md - timedelta(days=valid_days)
         self.history = self.trans.filter(pl.col("t_dat") < self.v_start)
-        self.valid = self.trans.filter(pl.col("t_dat") >= self.v_start)
+        self.valid = self.trans.filter(
+            (pl.col("t_dat") >= self.v_start) & (pl.col("t_dat") <= self.md))
         self.gt = ground_truth_from_transactions(self.valid)
         self.gt_users = list(self.gt.keys())
         logger.info(f"  GT: {len(self.gt_users):,} 用户 (valid_days={valid_days})")

@@ -34,17 +34,22 @@ class LGBMRanker:
         arr = df[cols].values if hasattr(df[cols], 'values') else np.array(df[cols])
         return arr.astype(np.float32, order="c")
 
-    def fit(self, train_df, valid_df=None):
-        """训练 LambdaRank 模型。valid_df 为 None 时不启用 early stopping。"""
+    def fit(self, train_df, valid_df=None, group_col="customer_id"):
+        """训练 LambdaRank 模型。valid_df 为 None 时不启用 early stopping。
+
+        Parameters
+        ----------
+        group_col : str — 查询分组列。多窗口联合训练时传带周后缀的列名。
+        """
         exclude = {"customer_id", "article_id", "label"} | DROPPED_FEATURES
         feat_cols = [c for c in train_df.columns if c not in exclude]
         self.feature_columns = feat_cols
 
-        train_df = train_df.sort("customer_id")
+        train_df = train_df.sort(group_col)
 
         X_train = self._to_numpy(train_df, feat_cols)
         y_train = self._to_numpy(train_df, ["label"]).ravel()
-        train_groups = train_df.group_by("customer_id", maintain_order=True).len()["len"].to_list()
+        train_groups = train_df.group_by(group_col, maintain_order=True).len()["len"].to_list()
         del train_df
 
         dtrain = lgb.Dataset(
@@ -52,10 +57,10 @@ class LGBMRanker:
 
         has_valid = valid_df is not None
         if has_valid:
-            valid_df = valid_df.sort("customer_id")
+            valid_df = valid_df.sort(group_col)
             X_valid = self._to_numpy(valid_df, feat_cols)
             y_valid = self._to_numpy(valid_df, ["label"]).ravel()
-            valid_groups = valid_df.group_by("customer_id", maintain_order=True).len()["len"].to_list()
+            valid_groups = valid_df.group_by(group_col, maintain_order=True).len()["len"].to_list()
             del valid_df
             dvalid = lgb.Dataset(
                 X_valid, label=y_valid, group=valid_groups, reference=dtrain)

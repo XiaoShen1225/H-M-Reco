@@ -86,7 +86,7 @@ class ChannelRegistry:
             "class": "Item2VecRecall",
             "args": ["articles", "history"],
             "kwargs": {"user_index": None},
-            "budget": 300, "weight": 4, "enabled": True,
+            "budget": 300, "weight": 4, "enabled": False,
         },
         "item_attribute": {
             "module": "hm_recommender.recall.item_attribute",
@@ -107,7 +107,7 @@ class ChannelRegistry:
             "class": "ComplementRecall",
             "args": ["articles", "history"],
             "kwargs": {"user_index": None},
-            "budget": 300, "weight": 4, "enabled": True,
+            "budget": 300, "weight": 4, "enabled": False,
         },
         "als": {
             "module": "hm_recommender.recall.als",
@@ -207,15 +207,16 @@ class ChannelRegistry:
         from .recall.profile import UserProfileRecall
         from .recall.repurchase import RepurchaseRecall
         from .recall.cooccurrence import CooccurrenceRecall
-        from .recall.item2vec import Item2VecRecall
         from .recall.item_attribute import ItemAttributeRecall
         from .recall.trending import TrendingRecall
-        from .recall.complement import ComplementRecall
         from .recall.als import ALSRecall
         from .recall.two_tower import TwoTowerRecall
         from .recall.content import ContentBasedRecall
         from .recall.geo import GeoBasedRecall
-        from .recall.visual import VisualRecall
+        try:
+            from .recall.visual import VisualRecall
+        except ImportError:
+            VisualRecall = None
 
         _CLASS_MAP = {
             "CandidateGenerator": CandidateGenerator,
@@ -224,10 +225,8 @@ class ChannelRegistry:
             "UserProfileRecall": UserProfileRecall,
             "RepurchaseRecall": RepurchaseRecall,
             "CooccurrenceRecall": CooccurrenceRecall,
-            "Item2VecRecall": Item2VecRecall,
             "ItemAttributeRecall": ItemAttributeRecall,
             "TrendingRecall": TrendingRecall,
-            "ComplementRecall": ComplementRecall,
             "ALSRecall": ALSRecall,
             "TwoTowerRecall": TwoTowerRecall,
             "ContentBasedRecall": ContentBasedRecall,

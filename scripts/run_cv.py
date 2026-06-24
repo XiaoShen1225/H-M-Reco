@@ -32,90 +32,19 @@ import polars as pl
 from datetime import timedelta
 
 from hm_recommender.config import (
-    get_cache_dirs, OUTPUT_DIR, RANDOM_SEED, TOP_K, VISUAL_BACKBONE,
+    get_cache_dirs, OUTPUT_DIR, RANDOM_SEED, TOP_K,
     TRAIN_CHUNK_USERS, VALID_SPLIT_RATIO, RECALL_CANDIDATE_LIMIT, ensure_output_dir,
     LGB_PARAMS, CPU_NUM_THREADS,
 )
 import hm_recommender.models.ranker as ranker_mod
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.data.loader import convert_customer_ids
-from hm_recommender.features import FeatureBuilder
-from hm_recommender.recall.user_index import UserIndex
-from hm_recommender.recall.visual_sim import get_visual_service
 from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
+from hm_recommender.evaluation.cv_utils import PerWindowFusion, load_feature_builder, load_user_id_map
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
 
 DEFAULT_CUTOFFS = [42, 35, 28, 21, 14, 7, 0]
-
-
-class PerWindowFusion:
-    """从 per-window parquet 惰性读取融合缓存，接口兼容 _predict_loop。"""
-
-    def __init__(self, rec_cache_dir, item_pop=None):
-        self._cands_lazy = pl.scan_parquet(os.path.join(rec_cache_dir, "recall_cands.parquet"))
-        meta_path = os.path.join(rec_cache_dir, "recall_meta.parquet")
-        self._meta_lazy = pl.scan_parquet(meta_path) if pathlib.Path(meta_path).exists() else None
-        self._item_pop = item_pop or []
-
-    def recall_channels_separately(self, user_ids, parallel=False):
-        return {}
-
-    def fuse_channel_results(self, channel_results, user_ids):
-        uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
-        filtered = self._cands_lazy.filter(
-            (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
-        ).collect()
-        chunk_set = set(int(u) for u in user_ids)
-        result = {}
-        for row in filtered.iter_rows(named=True):
-            uid = int(row["customer_id"])
-            if uid in chunk_set:
-                result[uid] = [int(a) for a in row["article_ids"]]
-        for uid in user_ids:
-            uid_int = int(uid)
-            if uid_int not in result:
-                result[uid_int] = []
-        return result
-
-    def get_all_recall_meta(self, user_ids):
-        if self._meta_lazy is None:
-            return {}
-        uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
-        filtered = self._meta_lazy.filter(
-            (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
-        ).collect()
-        chunk_set = set(int(u) for u in user_ids)
-        result = {}
-        for row in filtered.iter_rows(named=True):
-            uid = int(row["customer_id"])
-            if uid in chunk_set:
-                aid = int(row["article_id"])
-                result.setdefault(uid, {})[aid] = {
-                    "channel": row["channel"], "rank": int(row["rank"]),
-                }
-        return result
-
-
-def _preload_feature_store(feat_builder, feat_store_dir):
-    """预加载 Feature Store 表到内存。"""
-    for name in ["user_feat", "user_price", "fav", "cust_profile", "user_season", "user_season_div"]:
-        feat_builder._fs_paths.pop(name, None)
-    uidt_path = os.path.join(feat_store_dir, "user_item_dates.parquet")
-    if os.path.exists(uidt_path) and feat_builder._user_item_dates_df is None:
-        feat_builder._user_item_dates_df = pl.read_parquet(uidt_path)
-        feat_builder._fs_paths.pop("user_item_dates", None)
-    if feat_builder._user_cat_flat_dir is not None:
-        cat_dfs = []
-        for cat in feat_builder._cat_cols:
-            cat_path = os.path.join(feat_builder._user_cat_flat_dir, f"{cat}.parquet")
-            if os.path.exists(cat_path):
-                cat_dfs.append(pl.read_parquet(cat_path).with_columns(pl.lit(cat).alias("cat_col")))
-        if cat_dfs:
-            feat_builder._user_cat_flat_all = pl.concat(cat_dfs)
-        feat_builder._user_cat_flat_dir = None
-    else:
-        feat_builder._user_cat_flat_all = None
 
 
 def build_window_caches(cutoff_days, force=False):
@@ -190,12 +119,7 @@ def _build_samples(cutoff_days, max_train_users=None, build_samples=True):
     rec_cache_dir = cache_dirs["recall_cache_dir"]
     ch_cache_dir = cache_dirs["channel_cache_dir"]
 
-    map_path = os.path.join(ch_cache_dir, "user_id_map.json")
-    if not os.path.exists(map_path):
-        map_path = os.path.join(feat_store_dir, "user_id_map.json")
-    with open(map_path) as f:
-        int_to_str = json.load(f)
-    str_to_int = {v: int(k) for k, v in int_to_str.items()}
+    str_to_int = load_user_id_map(ch_cache_dir, feat_store_dir)
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
 
@@ -235,17 +159,7 @@ def _build_samples(cutoff_days, max_train_users=None, build_samples=True):
         h_clean["article_id"].value_counts().head(max(RECALL_CANDIDATE_LIMIT, 12))["article_id"].to_list()
     )
 
-    eval_cache_dir = str(pathlib.Path(OUTPUT_DIR) / "cache")
-    visual_svc = get_visual_service(eval_cache_dir, backbone=VISUAL_BACKBONE)
-    user_idx = UserIndex(h_clean)
-    feat_builder = FeatureBuilder.from_cache(
-        feat_store_dir, a_clean, c_clean, h_clean,
-        visual_sim_service=visual_svc, user_index=user_idx)
-    _preload_feature_store(feat_builder, feat_store_dir)
-    feat_builder._visual_sim = visual_svc
-    feat_builder._user_index = user_idx
-    feat_builder._visual_feature_names = ["vis_sim_max", "vis_sim_top3_mean", "vis_sim_latest"]
-    feat_builder.feature_names_ = feat_builder._build_feature_names()
+    feat_builder = load_feature_builder(feat_store_dir, a_clean, c_clean, h_clean)
 
     cands_path = os.path.join(rec_cache_dir, "recall_cands.parquet")
     meta_path = os.path.join(rec_cache_dir, "recall_meta.parquet")
@@ -308,6 +222,12 @@ def eval_window(cutoff_days, n_eval_users):
 
     # ── 预测 + MAP@12 ──
     eval_ids = sorted(gt_users)
+    # ── 评估泄露修复: 排除训练用户 ──
+    if train_split_users:
+        n_before = len(eval_ids)
+        eval_ids = [u for u in eval_ids if u not in train_split_users]
+        if len(eval_ids) < n_before:
+            print(f"  排除训练用户: {n_before:,} → {len(eval_ids):,} eval users")
     if n_eval_users and n_eval_users < len(eval_ids):
         rng2 = np.random.RandomState(RANDOM_SEED)
         eval_ids = sorted(rng2.choice(eval_ids, size=n_eval_users, replace=False).tolist())
@@ -385,11 +305,18 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
             customers=customers, rec_cache_dir=rec_cache_dir, valid_dates=f"{valid_start} ~ {valid_end}")
         print(f"    耗时: {time.time()-t0:.0f}s")
 
-        # ── 训练窗口：立即释放 feat_builder + customers (节省 ~500MB+ 每窗口) ──
-        if is_train:
+        # ── 训练窗口：释放 feat_builder + customers (节省 ~500MB+ 每窗口) ──
+        # 但若该窗口也用于评估则保留 (eval 需 fb 做 _predict_loop)
+        if is_train and cutoff not in eval_cutoffs:
             window_data[cutoff]["fb"] = None
             window_data[cutoff]["customers"] = None
             gc.collect()
+
+    # ── 记录训练用户原始 ID（评估泄露修复用）──
+    train_orig_uids = set()
+    for cutoff in train_cutoffs:
+        train_orig_uids.update(
+            window_data[cutoff]["samples"]["customer_id"].unique().to_list())
 
     # ── 周级查询分组：customer_id 追加窗口后缀 ──
     if apply_week_group:
@@ -415,6 +342,15 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
     merged = pl.concat(train_dfs)
     print(f"\n  合并训练集: {merged.height:,} samples, pos={merged['label'].sum()}, "
           f"users={merged['customer_id'].n_unique():,}")
+
+    # ── 银牌方案: 只保留有正样本的 query group ──
+    n_groups_before = merged["customer_id"].n_unique()
+    n_samples_before = merged.height
+    pos_custs = set(merged.filter(pl.col("label") == 1)["customer_id"].unique().to_list())
+    merged = merged.filter(pl.col("customer_id").is_in(pos_custs))
+    print(f"  正样本过滤: {n_samples_before:,} → {merged.height:,} samples, "
+          f"{len(pos_custs):,}/{n_groups_before:,} groups 保留 "
+          f"(丢弃 {n_groups_before - len(pos_custs):,} 个无正样本组)")
 
     # ── 训练 ──
     all_uids = merged["customer_id"].unique().to_list()
@@ -452,6 +388,13 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
     for cutoff in eval_cutoffs:
         wd = window_data[cutoff]
         eval_ids = sorted(wd["gt_users"])
+        # ── 评估泄露修复: 排除训练用户 (与银牌方案一致) ──
+        if cutoff in train_cutoffs:
+            n_before_excl = len(eval_ids)
+            eval_ids = [u for u in eval_ids if u not in train_orig_uids]
+            if len(eval_ids) < n_before_excl:
+                print(f"  排除训练用户: {n_before_excl:,} → {len(eval_ids):,} eval users "
+                      f"(移除 {n_before_excl - len(eval_ids):,} 个泄露用户)")
         if n_eval_users and n_eval_users < len(eval_ids):
             rng2 = np.random.RandomState(RANDOM_SEED)
             eval_ids = sorted(rng2.choice(eval_ids, size=n_eval_users, replace=False).tolist())
