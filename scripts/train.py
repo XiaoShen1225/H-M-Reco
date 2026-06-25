@@ -14,7 +14,7 @@ import numpy as np
 import polars as pl
 from hm_recommender.config import (
     get_cache_dirs, MODEL_PATH, OUTPUT_DIR, ensure_output_dir,
-    TRAIN_CHUNK_USERS, RANDOM_SEED,
+    TRAIN_CHUNK_USERS, RANDOM_SEED, LGB_ENSEMBLE_MODELS,
 )
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from hm_recommender.data.loader import convert_customer_ids
@@ -121,7 +121,7 @@ def train(sample_frac=None):
         val_samples = None
 
     ranker = LGBMRanker()
-    eval_info = ranker.fit(train_samples, val_samples)
+    eval_info = ranker.fit(train_samples, val_samples, n_models=LGB_ENSEMBLE_MODELS)
     for k in sorted(eval_info.keys()):
         v = eval_info[k]
         print(f"  {k}: {v:.6f}" if isinstance(v, float) else f"  {k}: {v}")

@@ -9,7 +9,7 @@ import polars as pl
 from .config import (
     RANDOM_SEED, TOP_K, OUTPUT_DIR, FEAT_STORE_DIR, RECALL_CACHE_DIR,
     MODEL_PATH, ensure_output_dir, VISUAL_BACKBONE, get_cache_dirs,
-    TRAIN_CHUNK_USERS,
+    TRAIN_CHUNK_USERS, LGB_ENSEMBLE_MODELS,
 )
 from .data import load_data, split_train_valid, CustomerCleaner, ArticleCleaner, TransactionCleaner
 from .recall.user_index import UserIndex
@@ -578,7 +578,7 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True):
 
         t_train = time.time()
         ranker = LGBMRanker()
-        eval_info = ranker.fit(train_df, valid_df)
+        eval_info = ranker.fit(train_df, valid_df, n_models=LGB_ENSEMBLE_MODELS)
         logger.info(f"  模型训练: {time.time()-t_train:.1f}s (iter={eval_info.get('best_iteration', '?')})")
 
         # MAP@12: 在验证集上评估最终排序质量

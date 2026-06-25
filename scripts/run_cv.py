@@ -34,7 +34,7 @@ from datetime import timedelta
 from hm_recommender.config import (
     get_cache_dirs, OUTPUT_DIR, RANDOM_SEED, TOP_K,
     TRAIN_CHUNK_USERS, VALID_SPLIT_RATIO, RECALL_CANDIDATE_LIMIT, ensure_output_dir,
-    LGB_PARAMS, CPU_NUM_THREADS,
+    LGB_PARAMS, CPU_NUM_THREADS, LGB_ENSEMBLE_MODELS,
 )
 import hm_recommender.models.ranker as ranker_mod
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
@@ -103,15 +103,24 @@ def build_window_caches(cutoff_days, force=False):
     return True
 
 
-def _build_samples(cutoff_days, max_train_users=None, build_samples=True):
+def _build_samples(cutoff_days, max_train_users=None, build_samples=True,
+                   articles=None, customers_int=None, transactions_int=None,
+                   str_to_int=None):
     """为指定 cutoff 构建训练样本和评估基础设施。
     返回 (samples_df, feat_builder, global_trending, gt, gt_users, customers_int,
            valid_start, valid_end, rec_cache_dir)。
 
     max_train_users: 限制训练样本的用户数，控制内存峰值（联合训练多窗口时必需）。
     build_samples: 是否构建训练样本 (评估窗口可跳过以省内存, 默认 True)。
+    articles/customers_int/transactions_int/str_to_int: 预加载共享数据
+        (eval_joint 跨窗口复用，未传入时自动加载)。
     """
-    articles, customers, transactions = load_data()
+    fresh_load = articles is None
+    if fresh_load:
+        articles, customers, transactions = load_data()
+    else:
+        customers = customers_int
+        transactions = transactions_int
 
     os.environ["HM_CV_CUTOFF_DAYS"] = str(cutoff_days)
     cache_dirs = get_cache_dirs(full=False)
@@ -119,9 +128,12 @@ def _build_samples(cutoff_days, max_train_users=None, build_samples=True):
     rec_cache_dir = cache_dirs["recall_cache_dir"]
     ch_cache_dir = cache_dirs["channel_cache_dir"]
 
-    str_to_int = load_user_id_map(ch_cache_dir, feat_store_dir)
-    customers = convert_customer_ids(customers, str_to_int)
-    transactions = convert_customer_ids(transactions, str_to_int)
+    if str_to_int is None:
+        str_to_int = load_user_id_map(ch_cache_dir, feat_store_dir)
+
+    if fresh_load:
+        customers = convert_customer_ids(customers, str_to_int)
+        transactions = convert_customer_ids(transactions, str_to_int)
 
     max_date = transactions["t_dat"].max()
     if cutoff_days > 0:
@@ -208,7 +220,9 @@ def eval_window(cutoff_days, n_eval_users):
     # ── 训练 LightGBM ──
     t_train = time.time()
     ranker = LGBMRanker()
-    eval_info = ranker.fit(train_df, valid_df) if valid_df is not None else ranker.fit(train_df)
+    eval_info = (ranker.fit(train_df, valid_df, n_models=LGB_ENSEMBLE_MODELS)
+                 if valid_df is not None
+                 else ranker.fit(train_df, n_models=LGB_ENSEMBLE_MODELS))
     best_iter = eval_info.get("best_iteration", 0)
     print(f"  训练完成: best_iter={best_iter} ({time.time()-t_train:.0f}s)")
 
@@ -289,6 +303,21 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
         print(f"  参数覆盖: {lgb_params_override}")
     print(f"{'='*60}")
 
+    # ── 预加载共享数据 (避免每窗口重复加载 31M 交易) ──
+    print("\n  预加载共享数据 ...")
+    t_load = time.time()
+    articles, customers_raw, transactions_raw = load_data()
+    # 用 cutoff=0 加载 user_id_map (所有窗口映射一致)
+    os.environ["HM_CV_CUTOFF_DAYS"] = "0"
+    cache_dirs_0 = get_cache_dirs(full=False)
+    str_to_int = load_user_id_map(cache_dirs_0["channel_cache_dir"], cache_dirs_0["feat_store_dir"])
+    customers_int = convert_customer_ids(customers_raw, str_to_int)
+    transactions_int = convert_customer_ids(transactions_raw, str_to_int)
+    del customers_raw, transactions_raw
+    print(f"  共享数据就绪 ({time.time()-t_load:.0f}s): "
+          f"articles={articles.height:,}, customers={customers_int.height:,}, "
+          f"transactions={transactions_int.height:,}")
+
     window_data = {}
     for cutoff in train_cutoffs + list(set(eval_cutoffs) - set(train_cutoffs)):
         if cutoff in window_data:
@@ -299,7 +328,9 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
         mt = max_train_users if is_train else None
         (samples, fb, trending, gt, gt_users, customers,
          valid_start, valid_end, rec_cache_dir) = _build_samples(
-            cutoff, max_train_users=mt, build_samples=is_train)
+            cutoff, max_train_users=mt, build_samples=is_train,
+            articles=articles, customers_int=customers_int,
+            transactions_int=transactions_int, str_to_int=str_to_int)
         window_data[cutoff] = dict(
             samples=samples, fb=fb, trending=trending, gt=gt, gt_users=gt_users,
             customers=customers, rec_cache_dir=rec_cache_dir, valid_dates=f"{valid_start} ~ {valid_end}")
@@ -311,6 +342,10 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
             window_data[cutoff]["fb"] = None
             window_data[cutoff]["customers"] = None
             gc.collect()
+
+    # 释放共享原始数据 (各窗口已持有过滤后的副本)
+    del articles, customers_int, transactions_int
+    gc.collect()
 
     # ── 记录训练用户原始 ID（评估泄露修复用）──
     train_orig_uids = set()
@@ -369,7 +404,7 @@ def eval_joint(train_cutoffs, eval_cutoffs, n_eval_users, lgb_params_override=No
     ei = ranker.fit(
         merged.filter(pl.col("customer_id").is_in(t_set)),
         merged.filter(pl.col("customer_id").is_in(v_set)) if v_set else None,
-        group_col=group_col)
+        group_col=group_col, n_models=LGB_ENSEMBLE_MODELS)
     best_iter = ei.get("best_iteration", 0)
     print(f"  联合训练完成: best_iter={best_iter} ({time.time()-t_train:.0f}s)")
 

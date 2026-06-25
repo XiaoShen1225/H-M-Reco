@@ -435,8 +435,8 @@ TrainingSampleBuilder.build():
 | 参数 | 值 | 说明 |
 |------|-----|------|
 | `objective` | `lambdarank` | 排序损失 |
-| `num_leaves` | 31 | 强正则化（原 63） |
-| `max_depth` | 7 | 树深度限制 |
+| `num_leaves` | 127 | 深树（原 31，20K 用户+深树验证有效） |
+| `max_depth` | 9 | 树深度限制（原 7） |
 | `learning_rate` | 0.03 | 学习率 |
 | `min_data_in_leaf` | 200 | 最小叶子样本 |
 | `lambda_l1` | 1.0 | L1 正则化 |
@@ -691,14 +691,15 @@ Tier 1: predict.py -n 5000 -r 5
 
 | 参数 | 值 | 参数 | 值 |
 |------|-----|------|-----|
-| `objective` | `lambdarank` | `num_leaves` | 31 |
-| `max_depth` | 7 | `learning_rate` | 0.03 |
-| `feature_fraction` | 0.7035 | `bagging_fraction` | 0.81732 |
-| `bagging_freq` | 7 | `min_data_in_leaf` | 200 |
-| `lambda_l1` | 1.0 | `lambda_l2` | 20.0 |
-| `min_sum_hessian_in_leaf` | 0.01 | `lambdarank_truncation_level` | 25 |
-| `num_boost_round` | 1500 | `early_stopping` | 15 |
-| `eval_at` | [12] | `random_state` | 610 |
+| `objective` | `lambdarank` | `boosting` | `goss` |
+| `num_leaves` | 127 | `max_depth` | 9 |
+| `learning_rate` | 0.03 | `feature_fraction` | 0.7035 |
+| `top_rate` | 0.2 | `other_rate` | 0.1 |
+| `min_data_in_leaf` | 200 | `lambda_l1` | 1.0 |
+| `lambda_l2` | 20.0 | `min_sum_hessian_in_leaf` | 0.01 |
+| `lambdarank_truncation_level` | 25 | `num_boost_round` | 1500 |
+| `early_stopping` | 15 | `eval_at` | [12] |
+| `random_state` | 610 | **Ensemble** | **5 models** |
 
 ### 11.4 特征配置
 
@@ -813,6 +814,7 @@ docs/
 
 | 日期 | 版本 | 变更 | 来源 |
 |------|------|------|------|
+| 2026-06-25 | 4.0 | 参数调优: num_leaves 31→127, max_depth 7→9 (20K用户+深树验证, MAP@12 +4.5%)；eval_joint 共享数据优化 (消除 7 次冗余加载)；训练用户扩展 3000→20000/窗口 | 参数调优 + 性能优化 |
 | 2026-06-24 | 3.7 | 脚本大扫除: 删除 18 个垃圾脚本 (4 弃用重排器 + 8 禁用通道 + 5 一次性实验 + 1 不完整半成品) + 8 个 `_reranked.parquet` 残留；建立 4 阶段核心流水线；SPEC 参数同步到 config.py 实际值 (nl=31, md=7, l1=1.0, l2=20.0)；Tier 2 协议简化为 `run_cv.py --joint` | 流程规范化 |
 | 2026-06-24 | 3.6 | 参数统一强化正则化 (num_leaves 63→31, lambda_l2 1.0→20.0, 新增 max_depth=7)；移除已弃用 reranker 文档引用；抽取公共模块 (cv_utils.py)；SPEC 命令表/工作流/范围表去重排器引用 | 参数收敛+代码规范化 |
 | 2026-06-21 | 3.5 | 新增 §10 评估迭代协议 (Tier1/Tier2) + §11 Baseline 定义 (通道/参数/特征/训练配置快照)；老 §10→§12 重编号 | 评估规范化 |

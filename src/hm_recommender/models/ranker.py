@@ -14,11 +14,12 @@ logger = get_logger(__name__)
 
 
 class LGBMRanker:
-    """LightGBM 二分类排序器 — raw_score 推理跳过 sigmoid，支持 ONNX 导出"""
+    """LightGBM 二分类排序器 — raw_score 推理跳过 sigmoid，支持 ONNX 导出 + Ensemble"""
 
     def __init__(self, params=None):
         self.params = params or LGB_PARAMS.copy()
-        self.model = None
+        self.model = None      # 单模型 (向后兼容, 始终指向 models[0])
+        self.models = []       # ensemble 模型列表
         self.feature_columns = None
         self._eval_result = {}
         self._onnx_session = None
@@ -34,26 +35,24 @@ class LGBMRanker:
         arr = df[cols].values if hasattr(df[cols], 'values') else np.array(df[cols])
         return arr.astype(np.float32, order="c")
 
-    def fit(self, train_df, valid_df=None, group_col="customer_id"):
-        """训练 LambdaRank 模型。valid_df 为 None 时不启用 early stopping。
+    def fit(self, train_df, valid_df=None, group_col="customer_id", n_models=1):
+        """训练 LambdaRank 模型。n_models > 1 时训练 ensemble 平均。
 
         Parameters
         ----------
         group_col : str — 查询分组列。多窗口联合训练时传带周后缀的列名。
+        n_models : int — ensemble 模型数 (不同 random_state)。
         """
         exclude = {"customer_id", "article_id", "label"} | DROPPED_FEATURES
         feat_cols = [c for c in train_df.columns if c not in exclude]
         self.feature_columns = feat_cols
 
+        # ── 数据准备 (一次, 所有模型共享) ──
         train_df = train_df.sort(group_col)
-
         X_train = self._to_numpy(train_df, feat_cols)
         y_train = self._to_numpy(train_df, ["label"]).ravel()
         train_groups = train_df.group_by(group_col, maintain_order=True).len()["len"].to_list()
         del train_df
-
-        dtrain = lgb.Dataset(
-            X_train, label=y_train, group=train_groups, feature_name=feat_cols)
 
         has_valid = valid_df is not None
         if has_valid:
@@ -62,52 +61,76 @@ class LGBMRanker:
             y_valid = self._to_numpy(valid_df, ["label"]).ravel()
             valid_groups = valid_df.group_by(group_col, maintain_order=True).len()["len"].to_list()
             del valid_df
-            dvalid = lgb.Dataset(
-                X_valid, label=y_valid, group=valid_groups, reference=dtrain)
-            valid_sets = [dtrain, dvalid]
-            valid_names = ["train", "valid"]
-            callbacks = [
-                lgb.early_stopping(LGB_EARLY_STOPPING),
-                lgb.log_evaluation(50),
-            ]
-        else:
-            valid_sets = [dtrain]
-            valid_names = ["train"]
-            callbacks = [lgb.log_evaluation(50)]
 
-        self.model = lgb.train(
-            self.params,
-            dtrain,
-            num_boost_round=LGB_NUM_ROUNDS,
-            valid_sets=valid_sets,
-            valid_names=valid_names,
-            callbacks=callbacks,
-        )
+        # ── 训练 N 个模型 (不同 seed) ──
+        self.models = []
+        base_seed = self.params.get("random_state", RANDOM_SEED)
 
+        for m_idx in range(n_models):
+            seed = base_seed + m_idx * 137
+            params_i = {**self.params, "random_state": seed}
+
+            dtrain = lgb.Dataset(
+                X_train, label=y_train, group=train_groups, feature_name=feat_cols)
+
+            if has_valid:
+                dvalid = lgb.Dataset(
+                    X_valid, label=y_valid, group=valid_groups, reference=dtrain)
+                valid_sets = [dtrain, dvalid]
+                valid_names = ["train", "valid"]
+                callbacks = [
+                    lgb.early_stopping(LGB_EARLY_STOPPING),
+                    lgb.log_evaluation(period=50 if n_models == 1 else 0),
+                ]
+            else:
+                valid_sets = [dtrain]
+                valid_names = ["train"]
+                callbacks = [lgb.log_evaluation(period=50 if n_models == 1 else 0)]
+
+            if n_models > 1:
+                print(f"  训练 model {m_idx+1}/{n_models} (seed={seed}) ...")
+
+            model_i = lgb.train(
+                params_i, dtrain,
+                num_boost_round=LGB_NUM_ROUNDS,
+                valid_sets=valid_sets,
+                valid_names=valid_names,
+                callbacks=callbacks,
+            )
+            self.models.append(model_i)
+
+        self.model = self.models[0]
         self._onnx_session = None
 
         if has_valid:
-            valid_scores = self.model.best_score["valid"]
+            valid_scores = self.models[0].best_score.get("valid", {})
             logger.info(f"LightGBM valid metric keys: {sorted(valid_scores.keys())}")
-            self._eval_result = {"best_iteration": self.model.best_iteration}
+            self._eval_result = {"best_iteration": self.models[0].best_iteration}
             for key, value in valid_scores.items():
                 self._eval_result[f"valid_{key}"] = value
         else:
             self._eval_result = {
-                "best_iteration": self.model.best_iteration,
-                "valid_map@12": float(self.model.best_score["train"].get("map@12", 0)),
+                "best_iteration": self.models[0].best_iteration,
+                "valid_map@12": float(self.models[0].best_score.get("train", {}).get("map@12", 0)),
             }
         return self._eval_result
 
     def predict_proba(self, X):
-        """预测分数（raw_score 跳过 sigmoid，仅排序场景）"""
+        """预测分数（raw_score 跳过 sigmoid）。ensemble 时取模型平均。"""
         if self._onnx_session is not None:
             return self._predict_onnx(X)
-        if self.model is None:
+        if not self.models:
             raise RuntimeError("模型尚未训练")
         cols = self.feature_columns
         X_arr = self._to_numpy(X, cols) if not isinstance(X, np.ndarray) else X
-        return self.model.predict(X_arr, raw_score=True, num_threads=-1)
+
+        if len(self.models) == 1:
+            return self.models[0].predict(X_arr, raw_score=True, num_threads=-1)
+
+        scores = np.zeros(len(X_arr), dtype=np.float64)
+        for m in self.models:
+            scores += m.predict(X_arr, raw_score=True, num_threads=-1)
+        return scores / len(self.models)
 
     # ── ONNX 导入/导出 ──────────────────────────────────────
 
@@ -177,33 +200,50 @@ class LGBMRanker:
     # ── 持久化 ──────────────────────────────────────────────
 
     def save(self, path):
-        """保存模型到文件"""
-        if self.model is None:
+        """保存模型到文件。ensemble 时保存多个文件 (path_0, path_1, ...)"""
+        if not self.models:
             raise RuntimeError("模型尚未训练")
-        self.model.save_model(path)
+        base = str(path).replace(".txt", "")
+        for i, m in enumerate(self.models):
+            p = f"{base}_{i}.txt" if len(self.models) > 1 else str(path)
+            m.save_model(p)
         meta_path = str(path).replace(".txt", "_meta.json")
         with open(meta_path, "w") as f:
-            json.dump({"feature_columns": self.feature_columns}, f)
+            json.dump({
+                "feature_columns": self.feature_columns,
+                "n_models": len(self.models),
+            }, f)
 
     def load(self, path):
-        """从文件加载模型"""
-        self.model = lgb.Booster(model_file=path)
-        self._onnx_session = None
+        """从文件加载模型。自动检测 ensemble (path_0, path_1, ...)"""
+        base = str(path).replace(".txt", "")
         meta_path = str(path).replace(".txt", "_meta.json")
         if os.path.exists(meta_path):
             with open(meta_path) as f:
                 meta = json.load(f)
             self.feature_columns = meta["feature_columns"]
+            n_models = meta.get("n_models", 1)
         else:
-            self.feature_columns = self.model.feature_name()
+            n_models = 1
+
+        self.models = []
+        for i in range(n_models):
+            p = f"{base}_{i}.txt" if n_models > 1 else str(path)
+            self.models.append(lgb.Booster(model_file=p))
+        self.model = self.models[0]
+        self._onnx_session = None
+
+        if not self.feature_columns:
+            self.feature_columns = self.models[0].feature_name()
         return self
 
     def feature_importance(self):
-        """返回特征重要性（Gain 排序）"""
-        if self.model is None:
+        """返回特征重要性（Gain 排序，ensemble 取首模）"""
+        if not self.models:
             raise RuntimeError("模型尚未训练")
-        imp = self.model.feature_importance(importance_type="gain")
-        names = self.model.feature_name()
+        m = self.models[0]
+        imp = m.feature_importance(importance_type="gain")
+        names = m.feature_name()
         idx = np.argsort(imp)[::-1]
         return pl.DataFrame({
             "feature": [names[i] for i in idx],

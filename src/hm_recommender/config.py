@@ -51,13 +51,13 @@ CPU_NUM_THREADS = int(os.getenv("CPU_NUM_THREADS", "0")) or None
 LGB_PARAMS = {
     "objective": "lambdarank",
     "metric": ["ndcg", "map"],
-    "boosting": "gbdt",
-    "num_leaves": 31,
-    "max_depth": 7,
+    "boosting": "goss",
+    "num_leaves": 127,
+    "max_depth": 9,
     "learning_rate": 0.03,
     "feature_fraction": 0.7035,
-    "bagging_fraction": 0.81732,
-    "bagging_freq": 7,
+    "top_rate": 0.2,
+    "other_rate": 0.1,
     "min_data_in_leaf": 200,
     "lambda_l1": 1.0,
     "lambda_l2": 20.0,
@@ -68,6 +68,7 @@ LGB_PARAMS = {
     "random_state": RANDOM_SEED,
     "eval_at": [12],
 }
+LGB_ENSEMBLE_MODELS = 5
 if CPU_NUM_THREADS:
     LGB_PARAMS["num_threads"] = CPU_NUM_THREADS
 
