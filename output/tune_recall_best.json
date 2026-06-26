@@ -1,24 +1,17 @@
 {
-  "recall300": 0.2685655317525214,
-  "recall100": 0.14400078566249952,
-  "budgets": {
-    "rule": 300,
-    "price_range": 300,
-    "profile": 300,
-    "repurchase": 300,
-    "cooccurrence": 300,
-    "item2vec": 300,
-    "trending": 300,
-    "complement": 300
-  },
+  "recall500": 0.2750,
+  "recall100": 0.0884,
   "weights": {
-    "rule": 7,
-    "price_range": 6,
-    "profile": 4,
-    "repurchase": 6,
-    "cooccurrence": 9,
-    "item2vec": 4,
-    "trending": 10,
-    "complement": 4
-  }
+    "rule": 2,
+    "price_range": 1,
+    "profile": 2,
+    "repurchase": 2,
+    "cooccurrence": 3,
+    "trending": 10
+  },
+  "limit": 500,
+  "cutoffs": [70, 35, 0],
+  "users_per_window": 10000,
+  "method": "三窗口平均 R@500, 69 trials (TPE 提前收敛)",
+  "supersedes": "单窗口 cutoff=0 (R@500=0.2959, 跨窗口衰减 16.5%)"
 }

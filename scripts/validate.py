@@ -18,10 +18,12 @@ sys.path.insert(0, os.path.join(BASE, "src"))
 
 from hm_recommender.config import get_cache_dirs, MODEL_PATH, RANDOM_SEED, VISUAL_BACKBONE
 from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
+from hm_recommender.data.loader import convert_customer_ids
 from hm_recommender.recall import MultiRecallFusion, UserIndex
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
+from hm_recommender.evaluation.cv_utils import load_user_id_map
 from hm_recommender.pipeline import _predict_loop
 from hm_recommender.experiment import ChannelRegistry
 
@@ -41,6 +43,14 @@ def load():
     a_clean = ac.transform(articles)
     h_clean = tc.transform(history, filter_price=False)
     v_clean = tc.transform(valid, filter_price=False)
+
+    # ID 转换 (channel parquet/Feature Store 用 Int32, 原始数据为 Utf8 hex)
+    chr_dir = get_cache_dirs(full=False)["channel_cache_dir"]
+    fs_dir = get_cache_dirs(full=False)["feat_store_dir"]
+    s2i = load_user_id_map(chr_dir, fs_dir)
+    c_clean = convert_customer_ids(c_clean, s2i)
+    h_clean = convert_customer_ids(h_clean, s2i)
+    v_clean = convert_customer_ids(v_clean, s2i)
 
     gt = ground_truth_from_transactions(v_clean)
     gt_users = sorted(gt.keys())

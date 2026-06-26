@@ -65,10 +65,12 @@ def main():
     print(f"  用户数: {len(all_users):,} ({time.time()-t1:.1f}s)")
 
     # 采样
+    sampled = False
     if args.users and args.users < len(all_users):
         import numpy as np
         rng = np.random.RandomState(args.seed)
-        all_users = rng.choice(all_users, size=args.users, replace=False).tolist()
+        all_users = sorted(rng.choice(all_users, size=args.users, replace=False).tolist())
+        sampled = True
         print(f"  用户采样: {args.users:,}")
 
     # ── 融合 + 缓存 ──
@@ -78,18 +80,15 @@ def main():
     pathlib.Path(rec_cache_dir).mkdir(parents=True, exist_ok=True)
 
     if args.full:
-        # ── 全量模式: 范围过滤 + Polars 分区 group_by RRF ──
-        # recall_range_df 利用 parquet predicate pushdown（只读相关 row group）
-        # 每 chunk 内 4 分区 group_by，避免单次 100M+ 行哈希爆炸
-        CHUNK = 50000
-        RRF_K = 60
+        # ── 全量模式: 分块范围过滤 + 向量化 RRF ──
+        CHUNK = 15000  # 与 eval 一致，每块 ~27M 行，安全在 100M 阈值内
         limit = RECALL_CANDIDATE_LIMIT
         tmpdir = tempfile.mkdtemp()
         part_paths = []
         meta_part_paths = []
         total_chunks = (len(all_users) + CHUNK - 1) // CHUNK
 
-        # ── 冷启动兜底: 时间衰减 trending (half-life=7天) ──
+        # 冷启动兜底: 时间衰减 trending (half-life=7天)
         t_gp = time.time()
         from hm_recommender.data.loader import load_data
         _, _, full_tx = load_data()
@@ -111,68 +110,26 @@ def main():
             chunk_min, chunk_max = chunk[0], chunk[-1]
             t_chunk = time.time()
 
-            # 1. 各通道读 Polars DataFrame（范围过滤，零 group_by）
-            dfs = []
+            # 1. 各通道范围过滤 + budget 裁剪
+            channel_dfs = {}
             for ch_name in CHANNELS:
                 ch = fusion.channels[ch_name]
                 df_ch = ch.recall_range_df(chunk_min, chunk_max)
                 if df_ch.height == 0:
                     continue
-                w = weights.get(ch_name, 1)
                 budget = budgets.get(ch_name, 100)
-                df_ch = (df_ch
-                    .filter(pl.col("rank") < budget)
-                    .with_columns([
-                        pl.lit(ch_name).alias("channel"),
-                        pl.lit(w, dtype=pl.Float32).alias("weight"),
-                        (pl.lit(w, dtype=pl.Float32) / (RRF_K + 1 + pl.col("rank").cast(pl.Float32)))
-                        .alias("rrf_score"),
-                    ]).select(["user_id", "article_id", "rrf_score", "rank", "channel"]))
-                dfs.append(df_ch)
+                channel_dfs[ch_name] = (
+                    df_ch.filter(pl.col("rank") < budget)
+                    .select(["user_id", "article_id", "rank"])
+                )
 
-            # 2. RRF 融合（有通道数据时）
-            cands_chunk = {}
-            meta_rows = []
-            n_total = 0
+            # 2. 向量化 RRF 融合 (统一实现)
+            n_total = sum(df.height for df in channel_dfs.values())
+            cands_chunk, meta_chunk = MultiRecallFusion.fuse_dataframes_weighted_rrf(
+                channel_dfs, weights, limit=limit)
+            del channel_dfs
 
-            if dfs:
-                df = pl.concat(dfs)
-                del dfs
-                n_total = df.height
-
-                # 按 user_id 分 4 区各自 group_by
-                N_PARTS = 4
-                part_size = max(1, (chunk_max - chunk_min + 1) // N_PARTS)
-                agg_parts = []
-                for p in range(N_PARTS):
-                    p_min = chunk_min + p * part_size
-                    p_max = p_min + part_size - 1 if p < N_PARTS - 1 else chunk_max
-                    part = df.filter((pl.col("user_id") >= p_min) & (pl.col("user_id") <= p_max))
-                    if part.height == 0:
-                        continue
-                    agg = part.group_by(["user_id", "article_id"]).agg([
-                        pl.col("rrf_score").sum(),
-                        pl.col("channel").gather(pl.col("rank").arg_min()).alias("best_ch"),
-                        pl.col("rank").min().alias("best_ch_rank"),
-                    ])
-                    agg_parts.append(agg)
-                del df
-
-                if agg_parts:
-                    agg_df = pl.concat(agg_parts).sort(["user_id", "rrf_score"], descending=[False, True])
-                    del agg_parts
-                    top_df = agg_df.group_by("user_id").head(limit)
-                    del agg_df
-
-                    # 收集融合结果
-                    for row in top_df.iter_rows(named=True):
-                        uid = int(row["user_id"])
-                        aid = int(row["article_id"])
-                        cands_chunk.setdefault(uid, []).append(aid)
-                        meta_rows.append((uid, aid, str(row["best_ch"]), int(row["best_ch_rank"])))
-                    del top_df
-
-            # 3. 冷启动补全: 不满 300 的用户用全局热门填充
+            # 3. 冷启动补全
             backfill_users = 0
             backfill_items = 0
             for uid in chunk:
@@ -183,13 +140,14 @@ def main():
                         if aid not in existing_set:
                             existing.append(aid)
                             existing_set.add(aid)
-                            meta_rows.append((uid, aid, "backfill", RECALL_CANDIDATE_LIMIT))
+                            meta_chunk.setdefault(uid, {})[aid] = {
+                                "channel": "backfill", "rank": limit, "channel_rank": limit}
                             backfill_items += 1
                             if len(existing) >= limit:
                                 break
                     backfill_users += 1
 
-            # 4. 写入 cands + meta
+            # 4. 写入 part
             if cands_chunk:
                 part_df = pl.DataFrame({
                     "customer_id": pl.Series(list(cands_chunk.keys()), dtype=pl.Int32),
@@ -199,22 +157,29 @@ def main():
                 part_df.write_parquet(part_path)
                 part_paths.append(part_path)
 
-            if meta_rows:
+            if meta_chunk:
+                meta_rows = []
+                for uid, items in meta_chunk.items():
+                    for aid, info in items.items():
+                        meta_rows.append({
+                            "customer_id": uid, "article_id": int(aid),
+                            "channel": info["channel"], "rank": int(info["rank"]),
+                            "channel_rank": int(info.get("channel_rank", info["rank"])),
+                        })
                 meta_df = pl.DataFrame(meta_rows, schema={
                     "customer_id": pl.Int32, "article_id": pl.Int32,
-                    "channel": pl.Utf8, "rank": pl.Int32,
+                    "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32,
                 }, orient="row").sort(["customer_id", "article_id"])
                 meta_part_path = os.path.join(tmpdir, f"meta_{ci//CHUNK:05d}.parquet")
                 meta_df.write_parquet(meta_part_path)
                 meta_part_paths.append(meta_part_path)
 
-            backfill_info = f", backfill {backfill_users} users +{backfill_items}" if backfill_users else ""
+            bf_info = f", backfill {backfill_users} users +{backfill_items}" if backfill_users else ""
             print(f"  chunk {ci//CHUNK + 1}/{total_chunks}: {n_total:,} 行 → "
-                  f"{len(cands_chunk):,} users, {len(meta_rows):,} meta"
-                  f"{backfill_info} "
-                  f"({time.time()-t_chunk:.0f}s)")
-            del cands_chunk, meta_rows, chunk; gc.collect()
+                  f"{len(cands_chunk):,} users{bf_info} ({time.time()-t_chunk:.0f}s)")
+            del cands_chunk, meta_chunk, chunk; gc.collect()
 
+        # 5. 合并 parts → 最终缓存
         if part_paths:
             pl.scan_parquet(part_paths).sink_parquet(
                 os.path.join(rec_cache_dir, "recall_cands.parquet"), compression="zstd")
@@ -226,11 +191,11 @@ def main():
                 os.path.join(rec_cache_dir, "recall_meta.parquet"), compression="zstd")
         else:
             pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32,
-                                 "channel": pl.Utf8, "rank": pl.Int32}
+                                 "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32}
                          ).write_parquet(os.path.join(rec_cache_dir, "recall_meta.parquet"))
         shutil.rmtree(tmpdir, ignore_errors=True)
     else:
-        # ── eval 模式: 加载训练数据，计算 trending 兜底 ──
+        # ── eval 模式: 分块范围过滤 + 向量化 RRF 融合 ──
         from hm_recommender.data.loader import load_data, convert_customer_ids
         import json
         map_path = os.path.join(ch_cache_dir, "user_id_map.json")
@@ -261,28 +226,151 @@ def main():
         global_pop = [int(a) for a in global_pop_df["article_id"].to_list()]
         del train_tx
 
-        cands = fusion.recall_many(all_users, limit=RECALL_CANDIDATE_LIMIT)
-        rec_meta = fusion.get_all_recall_meta(all_users)
+        # ── 向量化 RRF 融合 ──
+        limit = RECALL_CANDIDATE_LIMIT
+        tmpdir = tempfile.mkdtemp()
+        part_paths = []
+        meta_part_paths = []
 
-        # 冷启动补全
-        backfill_n = 0
-        for uid in all_users:
-            uid_int = int(uid)
-            existing = cands.get(uid_int, [])
-            if len(existing) < RECALL_CANDIDATE_LIMIT:
-                existing_set = set(existing)
-                for aid in global_pop:
-                    if aid not in existing_set:
-                        existing.append(aid)
-                        existing_set.add(aid)
-                        # meta: channel="backfill", rank=999
-                        rec_meta.setdefault(uid_int, {})[aid] = {"channel": "backfill", "rank": RECALL_CANDIDATE_LIMIT, "channel_rank": RECALL_CANDIDATE_LIMIT}
-                        if len(existing) >= RECALL_CANDIDATE_LIMIT:
-                            break
-                backfill_n += 1
-        print(f"  冷启动兜底: {backfill_n} users")
+        if sampled:
+            # 采样用户: is_in 过滤 (用户稀疏，范围分块会抓到非采样用户)
+            user_set = set(all_users)
+            channel_dfs = {}
+            for ch_name in CHANNELS:
+                ch_path = os.path.join(ch_cache_dir, f"{ch_name}.parquet")
+                df_ch = (
+                    pl.scan_parquet(ch_path)
+                    .filter(pl.col("user_id").is_in(user_set))
+                    .sort(["user_id", "rank"])
+                    .collect()
+                )
+                budget = budgets.get(ch_name, 100)
+                channel_dfs[ch_name] = (
+                    df_ch.filter(pl.col("rank") < budget)
+                    .select(["user_id", "article_id", "rank"])
+                )
+                print(f"  {ch_name}: {channel_dfs[ch_name].height:,} 行")
+            n_total = sum(df.height for df in channel_dfs.values())
+            cands, rec_meta = MultiRecallFusion.fuse_dataframes_weighted_rrf(
+                channel_dfs, weights, limit=limit)
+            del channel_dfs
 
-        fusion.save_recall_cache(all_users, rec_cache_dir, cands_dict=cands, recall_meta=rec_meta)
+            # 冷启动补全
+            backfill_n = 0
+            for uid in all_users:
+                uid_int = int(uid)
+                existing = cands.get(uid_int, [])
+                if len(existing) < limit:
+                    existing_set = set(existing)
+                    for aid in global_pop:
+                        if aid not in existing_set:
+                            existing.append(aid)
+                            existing_set.add(aid)
+                            rec_meta.setdefault(uid_int, {})[aid] = {
+                                "channel": "backfill", "rank": limit, "channel_rank": limit}
+                            if len(existing) >= limit:
+                                break
+                    backfill_n += 1
+            print(f"  融合: {n_total:,} 行 → {len(cands):,} users, "
+                  f"冷启动兜底: {backfill_n} users")
+        else:
+            # 全量用户: 范围分块 (用户 ID 连续稠密)
+            CHUNK = 15000
+            total_chunks = (len(all_users) + CHUNK - 1) // CHUNK
+
+            for ci in range(0, len(all_users), CHUNK):
+                chunk = all_users[ci:ci + CHUNK]
+                chunk_min, chunk_max = chunk[0], chunk[-1]
+                t_chunk = time.time()
+
+                # 1. 各通道范围过滤
+                channel_dfs = {}
+                for ch_name in CHANNELS:
+                    ch = fusion.channels[ch_name]
+                    df_ch = ch.recall_range_df(chunk_min, chunk_max)
+                    if df_ch.height == 0:
+                        continue
+                    budget = budgets.get(ch_name, 100)
+                    channel_dfs[ch_name] = (
+                        df_ch.filter(pl.col("rank") < budget)
+                        .select(["user_id", "article_id", "rank"])
+                    )
+
+                # 2. 向量化 RRF 融合
+                n_total = sum(df.height for df in channel_dfs.values())
+                cands_chunk, meta_chunk = MultiRecallFusion.fuse_dataframes_weighted_rrf(
+                    channel_dfs, weights, limit=limit)
+                del channel_dfs
+
+                # 3. 冷启动补全
+                backfill_users = 0
+                backfill_items = 0
+                for uid in chunk:
+                    existing = cands_chunk.get(uid, [])
+                    if len(existing) < limit:
+                        existing_set = set(existing)
+                        for aid in global_pop:
+                            if aid not in existing_set:
+                                existing.append(aid)
+                                existing_set.add(aid)
+                                meta_chunk.setdefault(uid, {})[aid] = {
+                                    "channel": "backfill", "rank": limit, "channel_rank": limit}
+                                backfill_items += 1
+                                if len(existing) >= limit:
+                                    break
+                        backfill_users += 1
+
+                # 4. 写入 part
+                if cands_chunk:
+                    part_df = pl.DataFrame({
+                        "customer_id": pl.Series(list(cands_chunk.keys()), dtype=pl.Int32),
+                        "article_ids": list(cands_chunk.values()),
+                    }).sort("customer_id")
+                    part_path = os.path.join(tmpdir, f"part_{ci//CHUNK:05d}.parquet")
+                    part_df.write_parquet(part_path)
+                    part_paths.append(part_path)
+
+                if meta_chunk:
+                    meta_rows = []
+                    for uid, items in meta_chunk.items():
+                        for aid, info in items.items():
+                            meta_rows.append({
+                                "customer_id": uid, "article_id": int(aid),
+                                "channel": info["channel"], "rank": int(info["rank"]),
+                                "channel_rank": int(info.get("channel_rank", info["rank"])),
+                            })
+                    meta_df = pl.DataFrame(meta_rows, schema={
+                        "customer_id": pl.Int32, "article_id": pl.Int32,
+                        "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32,
+                    }, orient="row").sort(["customer_id", "article_id"])
+                    meta_part_path = os.path.join(tmpdir, f"meta_{ci//CHUNK:05d}.parquet")
+                    meta_df.write_parquet(meta_part_path)
+                    meta_part_paths.append(meta_part_path)
+
+                bf_info = f", backfill {backfill_users} users +{backfill_items}" if backfill_users else ""
+                print(f"  chunk {ci//CHUNK + 1}/{total_chunks}: {n_total:,} 行 → "
+                      f"{len(cands_chunk):,} users{bf_info} ({time.time()-t_chunk:.0f}s)")
+                del cands_chunk, meta_chunk, chunk; gc.collect()
+
+            # 5. 合并 parts → 最终缓存
+            if part_paths:
+                pl.scan_parquet(part_paths).sink_parquet(
+                    os.path.join(rec_cache_dir, "recall_cands.parquet"), compression="zstd")
+            else:
+                pl.DataFrame(schema={"customer_id": pl.Int32, "article_ids": pl.List(pl.Int32)}
+                             ).write_parquet(os.path.join(rec_cache_dir, "recall_cands.parquet"))
+            if meta_part_paths:
+                pl.scan_parquet(meta_part_paths).sink_parquet(
+                    os.path.join(rec_cache_dir, "recall_meta.parquet"), compression="zstd")
+            else:
+                pl.DataFrame(schema={"customer_id": pl.Int32, "article_id": pl.Int32,
+                                     "channel": pl.Utf8, "rank": pl.Int32, "channel_rank": pl.Int32}
+                             ).write_parquet(os.path.join(rec_cache_dir, "recall_meta.parquet"))
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        if sampled:
+            fusion.save_recall_cache(all_users, rec_cache_dir, cands_dict=cands, recall_meta=rec_meta)
+            os.rmdir(tmpdir)  # 采样路径未使用 tmpdir
 
     print(f"  融合完成 ({time.time()-t2:.1f}s)")
 

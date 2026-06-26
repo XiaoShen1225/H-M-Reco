@@ -44,7 +44,7 @@ from hm_recommender.evaluation import ground_truth_from_transactions, mapk
 from hm_recommender.evaluation.cv_utils import PerWindowFusion, load_feature_builder, load_user_id_map
 from hm_recommender.pipeline import _predict_loop, _cold_start_fill
 
-DEFAULT_CUTOFFS = [42, 35, 28, 21, 14, 7, 0]
+DEFAULT_CUTOFFS = [70, 63, 56, 49, 42, 35, 28, 21, 14, 7, 0]
 
 
 def build_window_caches(cutoff_days, force=False):

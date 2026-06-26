@@ -179,6 +179,67 @@ class MultiRecallFusion:
 
         return result, recall_meta
 
+    @staticmethod
+    def fuse_dataframes_weighted_rrf(channel_dfs, weights, limit=None, k=60):
+        """向量化加权 RRF 融合 — Polars group_by 单次聚合，替代 per-user 循环。
+
+        Args:
+            channel_dfs: {ch_name: df(user_id, article_id, rank)}
+            weights: {ch_name: weight}
+            limit: 最终候选数 (default RECALL_CANDIDATE_LIMIT)
+            k: RRF 平滑常数
+
+        Returns:
+            (cands: dict[int, list[int]], meta: dict[int, dict[int, dict]])
+        """
+        if limit is None:
+            limit = RECALL_CANDIDATE_LIMIT
+
+        frames = []
+        for ch_name, df in channel_dfs.items():
+            if df.height == 0:
+                continue
+            w = weights.get(ch_name, 1)
+            frames.append(
+                df.with_columns([
+                    (pl.lit(w, dtype=pl.Float32) / (k + 1.0 + pl.col("rank").cast(pl.Float32))).alias("score"),
+                    pl.lit(ch_name).alias("channel"),
+                ]).select(["user_id", "article_id", "score", "rank", "channel"])
+            )
+
+        if not frames:
+            return {}, {}
+
+        combined = pl.concat(frames)
+        agg = combined.group_by(["user_id", "article_id"]).agg([
+            pl.col("score").sum(),
+            pl.col("channel").sort_by("rank").first().alias("best_ch"),
+            pl.col("rank").min().alias("best_ch_rank"),
+        ])
+        topk = (
+            agg.sort(["user_id", "score"], descending=[False, True])
+            .group_by("user_id")
+            .agg([
+                pl.col("article_id").head(limit),
+                pl.col("best_ch").head(limit),
+                pl.col("best_ch_rank").head(limit),
+            ])
+        )
+
+        cands = {}
+        meta = {}
+        for row in topk.iter_rows(named=True):
+            uid = int(row["user_id"])
+            aids = [int(a) for a in row["article_id"]]
+            chs = row["best_ch"]
+            ch_ranks = row["best_ch_rank"]
+            cands[uid] = aids
+            meta[uid] = {}
+            for i, (aid, ch, cr) in enumerate(zip(aids, chs, ch_ranks)):
+                meta[uid][aid] = {"channel": ch, "rank": i, "channel_rank": int(cr)}
+
+        return cands, meta
+
     def recall_one(self, user_id, limit: int | None = None) -> list[int]:
         """Union + dedup 召回（单用户）"""
         if limit is None:
