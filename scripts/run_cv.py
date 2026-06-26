@@ -86,6 +86,7 @@ def build_window_caches(cutoff_days, force=False):
     # 3. Feature Store
     print(f"\n  [3/3] Feature Store ...")
     t4 = time.time()
+    cv_cache_base = pathlib.Path(OUTPUT_DIR) / f"cache_cv/cutoff_{cutoff_days}d"
     feat_store = cv_cache_base / "features" / "misc.json"
     if not force and feat_store.exists():
         print(f"  已存在，跳过")
