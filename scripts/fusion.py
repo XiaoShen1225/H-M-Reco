@@ -62,6 +62,10 @@ def main():
         .to_list()
     )
     all_users = sorted(int(u) for u in all_users_raw)
+    # 过滤异常用户 (user_id=0 在 cache_full 旧缓存中有 ~3.5 亿候选行)
+    if 0 in all_users:
+        all_users.remove(0)
+        print(f"  已过滤异常用户 user_id=0")
     print(f"  用户数: {len(all_users):,} ({time.time()-t1:.1f}s)")
 
     # 采样
@@ -80,8 +84,8 @@ def main():
     pathlib.Path(rec_cache_dir).mkdir(parents=True, exist_ok=True)
 
     if args.full:
-        # ── 全量模式: 分块范围过滤 + 向量化 RRF ──
-        CHUNK = 15000  # 与 eval 一致，每块 ~27M 行，安全在 100M 阈值内
+        # ── 全量模式: 分块范围过滤 (predicate pushdown) + 向量化 RRF ──
+        CHUNK = 15000
         limit = RECALL_CANDIDATE_LIMIT
         tmpdir = tempfile.mkdtemp()
         part_paths = []

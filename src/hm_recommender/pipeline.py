@@ -294,29 +294,37 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
             t_cheap = 0
 
         # ── Phase 3: 融合 ──
-        cands_dict = fusion.fuse_channel_results(channel_results, chunk)
+        cands = fusion.fuse_channel_results(channel_results, chunk)
         recall_meta = fusion.get_all_recall_meta(user_ids=chunk)
         del channel_results
 
-        uid_list, aid_list = [], []
-        for uid_int, aids in cands_dict.items():
-            if not aids:
+        if isinstance(cands, pl.DataFrame):
+            # PerWindowFusion: DataFrame 直出，零 Python 转换
+            pairs = cands
+            del cands
+            if len(pairs) == 0:
+                pos = chunk_end
                 continue
-            for aid in aids:
-                uid_list.append(uid_int)
-                aid_list.append(int(aid))
-        del cands_dict
-        if not uid_list:
-            pos = chunk_end
-            continue
-
-        pairs = pl.DataFrame({
-            "customer_id": pl.Series("customer_id", uid_list, dtype=pl.Int32),
-            "article_id": pl.Series("article_id", aid_list, dtype=pl.Int32),
-        })
-        n_pairs_chunk = len(pairs)
-        del uid_list, aid_list
-        total_pairs += n_pairs_chunk
+        elif isinstance(cands, dict):
+            uid_list, aid_list = [], []
+            for uid_int, aids in cands.items():
+                if not aids:
+                    continue
+                for aid in aids:
+                    uid_list.append(uid_int)
+                    aid_list.append(int(aid))
+            del cands
+            if not uid_list:
+                pos = chunk_end
+                continue
+            pairs = pl.DataFrame({
+                "customer_id": pl.Series("customer_id", uid_list, dtype=pl.Int32),
+                "article_id": pl.Series("article_id", aid_list, dtype=pl.Int32),
+            })
+            del uid_list, aid_list
+        else:
+            raise TypeError(f"不支持的融合结果类型: {type(cands)}")
+        total_pairs += len(pairs)
 
         # ── Phase 4: 全特征 + 精排 ──
         t_feat = time.time()
@@ -350,7 +358,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         submission_df.select(["customer_id", "prediction"]).write_parquet(part_path)
         sub_part_paths.append(part_path)
 
-        n_pairs = n_pairs_chunk
+        n_pairs = len(pairs) if isinstance(pairs, pl.DataFrame) else 0
         del pairs, submission_df
         gc.collect()
 

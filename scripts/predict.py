@@ -94,17 +94,21 @@ def main():
     ranker = LGBMRanker()
     ranker.load(MODEL_PATH)
 
-    # ONNX 加速 — 采样模式启用，全量模式禁用（ONNX 内存池 ~500MB，近 OOM 时易 segfault）
+    # ONNX 加速 — 用 hummingbird (onnxmltools 在 Windows 上 ml_dtypes 兼容性差)
     onnx_path = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.onnx")
-    if not args.full:
+    if not pathlib.Path(onnx_path).exists():
         try:
-            ranker.export_onnx(onnx_path)
-            ranker.load_onnx(onnx_path)
-            print("  ONNX 推理加速已启用")
-        except (ImportError, ModuleNotFoundError):
-            pass
-    else:
-        print("  全量模式跳过 ONNX (节省内存)", flush=True)
+            ranker.export_onnx(onnx_path, use_onnxmltools=False)
+        except Exception:
+            try:
+                ranker.export_onnx(onnx_path, use_onnxmltools=True)
+            except Exception:
+                pass
+    try:
+        ranker.load_onnx(onnx_path)
+        print("  ONNX 推理加速已启用", flush=True)
+    except Exception:
+        print("  ONNX 不可用，回退原生 LightGBM", flush=True)
 
     if args.eval_users or not args.full:
         n_rounds = args.rounds

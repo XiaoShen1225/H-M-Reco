@@ -25,39 +25,30 @@ class PerWindowFusion:
         return {}
 
     def fuse_channel_results(self, channel_results, user_ids):
+        """返回 Polars DataFrame (customer_id, article_id)，消灭 iter_rows 陷阱"""
         uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
         filtered = self._cands_lazy.filter(
             (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
         ).collect()
-        chunk_set = set(int(u) for u in user_ids)
-        result = {}
-        for row in filtered.iter_rows(named=True):
-            uid = int(row["customer_id"])
-            if uid in chunk_set:
-                result[uid] = [int(a) for a in row["article_ids"]]
-        for uid in user_ids:
-            uid_int = int(uid)
-            if uid_int not in result:
-                result[uid_int] = []
-        return result
+        # 范围过滤已含目标用户，explode 一次性展开 list 列（Polars 原生，无 Python 转换）
+        return (
+            filtered
+            .explode("article_ids")
+            .select(pl.col("customer_id"), pl.col("article_ids").alias("article_id").cast(pl.Int32))
+        )
 
     def get_all_recall_meta(self, user_ids):
         if self._meta_lazy is None:
-            return {}
+            return None
         uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
-        filtered = self._meta_lazy.filter(
-            (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
-        ).collect()
-        chunk_set = set(int(u) for u in user_ids)
-        result = {}
-        for row in filtered.iter_rows(named=True):
-            uid = int(row["customer_id"])
-            if uid in chunk_set:
-                aid = int(row["article_id"])
-                result.setdefault(uid, {})[aid] = {
-                    "channel": row["channel"], "rank": int(row["rank"]),
-                }
-        return result
+        return (
+            self._meta_lazy
+            .filter((pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max))
+            .select(pl.col("customer_id"), pl.col("article_id"),
+                    pl.col("channel").alias("_ch"),
+                    pl.col("channel_rank").fill_null(pl.col("rank")).alias("_cr"))
+            .collect()
+        )
 
 
 def load_feature_builder(feat_store_dir, a_clean, c_clean, h_clean):

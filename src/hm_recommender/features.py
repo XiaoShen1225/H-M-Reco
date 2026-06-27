@@ -1707,20 +1707,27 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
 
         # 提取 recall_meta 中的 channel 和 channel_rank（Polars join 替代逐行循环）
         if recall_meta is not None:
-            meta_rows = []
-            for uid, items in recall_meta.items():
-                uid_int = int(uid)
-                for aid, info in items.items():
-                    meta_rows.append({
-                        "customer_id": uid_int,
-                        "article_id": int(aid),
-                        "_ch": info.get("channel", ""),
-                        "_cr": info.get("channel_rank", info.get("rank", 0)),
-                    })
-            meta_df = pl.DataFrame(meta_rows, schema={
-                "customer_id": pl.Int32, "article_id": pl.Int32,
-                "_ch": pl.Utf8, "_cr": pl.Int32,
-            }, orient="row")
+            if isinstance(recall_meta, pl.DataFrame):
+                meta_df = recall_meta.select(
+                    pl.col("customer_id"), pl.col("article_id"),
+                    pl.col("_ch").fill_null(""),
+                    pl.col("_cr").fill_null(0),
+                )
+            else:
+                meta_rows = []
+                for uid, items in recall_meta.items():
+                    uid_int = int(uid)
+                    for aid, info in items.items():
+                        meta_rows.append({
+                            "customer_id": uid_int,
+                            "article_id": int(aid),
+                            "_ch": info.get("channel", ""),
+                            "_cr": info.get("channel_rank", info.get("rank", 0)),
+                        })
+                meta_df = pl.DataFrame(meta_rows, schema={
+                    "customer_id": pl.Int32, "article_id": pl.Int32,
+                    "_ch": pl.Utf8, "_cr": pl.Int32,
+                }, orient="row")
             pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
             channels = pairs["_ch"].fill_null("").to_list()
             channel_ranks = pairs["_cr"].fill_null(0).to_numpy().astype(np.float32)
@@ -2270,23 +2277,29 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         from .experiment import ChannelRegistry
         CHANNELS = ChannelRegistry().enabled_names()
         if recall_meta is not None and len(recall_meta) > 0:
-            # 扁平化 recall_meta dict → DataFrame，一次 join 替代多次 iter_rows
-            # 仅处理当前 batch 中的用户，避免跨 chunk 累积的 meta 导致 O(n²) 膨胀
-            batch_uids = set(pairs["customer_id"].to_list())
-            meta_rows = []
-            for uid, items in recall_meta.items():
-                uid_int = int(uid)
-                if uid_int not in batch_uids:
-                    continue
-                for aid, info in items.items():
-                    meta_rows.append((uid_int, int(aid), info.get("channel", ""), info.get("rank", 1)))
-            meta_df = pl.DataFrame(meta_rows, schema={
-                "customer_id": pl.Int32, "article_id": pl.Int32,
-                "_ch": pl.Utf8, "_rk": pl.Int32,
-            }, orient="row")
+            if isinstance(recall_meta, pl.DataFrame):
+                # PerWindowFusion: DataFrame 直出，零 iter_rows 开销
+                meta_df = recall_meta.select(
+                    pl.col("customer_id"), pl.col("article_id"),
+                    pl.col("_ch").fill_null(""),
+                    pl.col("_cr").fill_null(1).alias("_rk"),
+                )
+            else:
+                # 兼容旧 dict 格式
+                batch_uids = set(pairs["customer_id"].to_list())
+                meta_rows = []
+                for uid, items in recall_meta.items():
+                    uid_int = int(uid)
+                    if uid_int not in batch_uids:
+                        continue
+                    for aid, info in items.items():
+                        meta_rows.append((uid_int, int(aid), info.get("channel", ""), info.get("rank", 1)))
+                meta_df = pl.DataFrame(meta_rows, schema={
+                    "customer_id": pl.Int32, "article_id": pl.Int32,
+                    "_ch": pl.Utf8, "_rk": pl.Int32,
+                }, orient="row")
 
             pairs = pairs.join(meta_df, on=["customer_id", "article_id"], how="left")
-            # 一次性计算所有通道标记和共识排名（单个 with_columns 减少中间物化）
             max_rank = max(meta_df["_rk"].max(), 1)
             pairs = pairs.with_columns([
                 pl.col("_ch").fill_null("").eq(pl.lit(ch)).cast(pl.Int8).alias(f"recall_channel_{ch}")

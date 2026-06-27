@@ -23,6 +23,7 @@ class LGBMRanker:
         self.feature_columns = None
         self._eval_result = {}
         self._onnx_session = None
+        self._onnx_sessions = []
 
     def _to_numpy(self, df, cols=None):
         """将 Polars/pandas DataFrame 转为 float32 numpy array（C-contiguous）"""
@@ -101,6 +102,7 @@ class LGBMRanker:
 
         self.model = self.models[0]
         self._onnx_session = None
+        self._onnx_sessions = []
 
         if has_valid:
             valid_scores = self.models[0].best_score.get("valid", {})
@@ -117,7 +119,7 @@ class LGBMRanker:
 
     def predict_proba(self, X):
         """预测分数（raw_score 跳过 sigmoid）。ensemble 时取模型平均。"""
-        if self._onnx_session is not None:
+        if self._onnx_sessions:
             return self._predict_onnx(X)
         if not self.models:
             raise RuntimeError("模型尚未训练")
@@ -135,67 +137,107 @@ class LGBMRanker:
     # ── ONNX 导入/导出 ──────────────────────────────────────
 
     def export_onnx(self, path, use_onnxmltools=True):
-        """导出模型为 ONNX 格式。
+        """导出模型为 ONNX 格式。ensemble 时导出多个文件 (path_0.onnx, path_1.onnx, ...)
 
         Parameters
         ----------
-        path : str — 输出 .onnx 文件路径
+        path : str — 输出 .onnx 文件路径（ensemble 时自动追加 _0, _1, ... 后缀）
         use_onnxmltools : bool — True 用 onnxmltools, False 用 hummingbird-ml
         """
-        if self.model is None:
+        if not self.models:
             raise RuntimeError("模型尚未训练")
 
         n_features = len(self.feature_columns)
+        base = str(path).replace(".onnx", "")
 
-        if use_onnxmltools:
-            try:
-                from onnxmltools import convert_lightgbm
-                from onnxconverter_common.data_types import FloatTensorType
-            except ImportError:
-                raise ImportError(
-                    "需要 onnxmltools + onnxconverter-common: pip install onnxmltools onnxconverter-common")
+        for i, m in enumerate(self.models):
+            if len(self.models) > 1:
+                p = f"{base}_{i}.onnx"
+            else:
+                p = path
 
-            initial_type = [("input", FloatTensorType([None, n_features]))]
-            onnx_model = convert_lightgbm(
-                self.model, initial_types=initial_type,
-                target_opset=12,
-            )
-            with open(path, "wb") as f:
-                f.write(onnx_model.SerializeToString())
-        else:
-            try:
-                import hummingbird.ml as hml
-            except ImportError:
-                raise ImportError("需要 hummingbird-ml: pip install hummingbird-ml")
-            hml_model = hml.convert(self.model, "onnx", extra_config={"n_features": n_features})
-            hml_model.save(path)
+            if use_onnxmltools:
+                try:
+                    from onnxmltools import convert_lightgbm
+                    from onnxconverter_common.data_types import FloatTensorType
+                except ImportError:
+                    raise ImportError(
+                        "需要 onnxmltools + onnxconverter-common: pip install onnxmltools onnxconverter-common")
+                initial_type = [("input", FloatTensorType([None, n_features]))]
+                onnx_model = convert_lightgbm(
+                    m, initial_types=initial_type, target_opset=12)
+                with open(p, "wb") as f:
+                    f.write(onnx_model.SerializeToString())
+            else:
+                try:
+                    import hummingbird.ml as hml
+                except ImportError:
+                    raise ImportError("需要 hummingbird-ml: pip install hummingbird-ml")
+                hml_model = hml.convert(m, "onnx", extra_config={"n_features": n_features})
+                hml_model.save(p)
 
-        logger.info(f"ONNX 模型已保存: {path} ({os.path.getsize(path)/1024:.0f} KB)")
+        logger.info(f"ONNX 模型已保存: {base}_*.onnx ({len(self.models)} 个)")
 
     def load_onnx(self, path):
-        """加载 ONNX 模型到 _onnx_session（predict_proba 自动使用）"""
+        """加载 ONNX 模型。ensemble 时自动检测 path_0.onnx, path_1.onnx, ..."""
         try:
             import onnxruntime as ort
         except ImportError:
             raise ImportError("需要 onnxruntime: pip install onnxruntime")
 
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 1
-        opts.inter_op_num_threads = 1
-        self._onnx_session = ort.InferenceSession(path, sess_options=opts)
-        logger.info(f"ONNX 会话已加载: {path}")
+        base = str(path).replace(".onnx", "")
+        self._onnx_sessions = []
+
+        # 检测 ensemble (_0, _1, ...) 或单模型
+        p0 = f"{base}_0.onnx"
+        if os.path.exists(p0):
+            paths, i = [], 0
+            while os.path.exists(f"{base}_{i}.onnx"):
+                paths.append(f"{base}_{i}.onnx")
+                i += 1
+        elif os.path.exists(path):
+            paths = [path]
+        else:
+            raise FileNotFoundError(f"ONNX 文件不存在: {p0} 或 {path}")
+
+        for p in paths:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            opts.inter_op_num_threads = 1
+            self._onnx_sessions.append(ort.InferenceSession(p, sess_options=opts))
+
+        logger.info(f"ONNX 会话已加载: {len(self._onnx_sessions)} 个模型")
 
     def _predict_onnx(self, X):
-        """ONNX 推理（内部使用）"""
+        """ONNX 推理（内部使用）。ensemble 时并行跑多个 ONNX 会话取平均。"""
         cols = self.feature_columns
         X_arr = self._to_numpy(X, cols) if not isinstance(X, np.ndarray) else X
-        input_name = self._onnx_session.get_inputs()[0].name
-        out_name = self._onnx_session.get_outputs()[0].name
-        return self._onnx_session.run([out_name], {input_name: X_arr})[0].ravel()
+        if len(self._onnx_sessions) == 1:
+            sess = self._onnx_sessions[0]
+            input_name = sess.get_inputs()[0].name
+            out_name = sess.get_outputs()[0].name
+            return sess.run([out_name], {input_name: X_arr})[0].ravel()
+
+        # 多模型 ensemble: 并行推理
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        scores = np.zeros(len(X_arr), dtype=np.float64)
+
+        def _run_one(sess):
+            input_name = sess.get_inputs()[0].name
+            out_name = sess.get_outputs()[0].name
+            return sess.run([out_name], {input_name: X_arr})[0].ravel()
+
+        with ThreadPoolExecutor(max_workers=len(self._onnx_sessions)) as ex:
+            futures = {ex.submit(_run_one, s): i for i, s in enumerate(self._onnx_sessions)}
+            for fut in as_completed(futures):
+                scores += fut.result()
+
+        return scores / len(self._onnx_sessions)
 
     def unload_onnx(self):
         """释放 ONNX 会话，回退到 LightGBM 原生 predict"""
         self._onnx_session = None
+        self._onnx_sessions = []
 
     # ── 持久化 ──────────────────────────────────────────────
 
@@ -232,6 +274,7 @@ class LGBMRanker:
             self.models.append(lgb.Booster(model_file=p))
         self.model = self.models[0]
         self._onnx_session = None
+        self._onnx_sessions = []
 
         if not self.feature_columns:
             self.feature_columns = self.models[0].feature_name()
