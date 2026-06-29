@@ -18,44 +18,37 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（当前最�
 
 | 阶段 | 命令 | 功能 |
 |------|------|------|
-| P1 | `python scripts/run_recall.py` | 8 通道召回 + RRF 融合 → `recall_cands.parquet` |
-| P1b | `python scripts/fusion.py` | 仅重新融合（通道不变、仅调权重时用） |
-| P2 | `python scripts/prepare_features.py` | 重建 Feature Store → `features/` |
-| P3 | `python scripts/train.py` | 时序隔离训练 → `lgb_model.txt` |
-| P4 | `python scripts/predict.py -n 5000 -r 5` | 采样评估 MAP@12 (Tier 1) |
-| P4 | `python scripts/predict.py` | 全量 75K MAP@12 评估 |
-| P4 | `python scripts/predict.py --full` | Kaggle Submission |
+| P1 | `python scripts/prepare.py` | 一站式召回 + 特征缓存 |
+| P1 | `python scripts/prepare.py --submit` | 提交模式 (cache_full/) |
+| P2 | `python scripts/train.py` | 时序隔离训练 → `lgb_model.txt` |
+| P3 | `python scripts/predict.py -n 5000 -r 5` | 采样评估 MAP@12 |
+| P3 | `python scripts/predict.py` | 全量 75K MAP@12 评估 |
+| P3 | `python scripts/predict.py --submit` | Kaggle Submission |
 
 ### CV 实验
 
 | 命令 | 功能 |
 |------|------|
-| `python scripts/run_cv.py` | 完整 CV：召回+特征+训练+评估 (7 窗口) |
-| `python scripts/run_cv.py -w 0 -n 5000` | 单窗口快速评估 |
-| `python scripts/run_cv.py --joint -n 5000` | 6→1 多窗口联合训练 + 周级分组 |
-| `python scripts/run_cv.py --joint --train-windows 14,7 --eval-windows 0 -n 5000` | 2 窗口联合训练 |
-| `python scripts/run_cv.py --skip-build -w 0 -n 5000` | 仅训练+评估 (复用已有缓存) |
-| `python scripts/run_cv.py --skip-build --joint -n 5000` | 联合训练+评估 (复用已有缓存) |
-
+| `python scripts/train.py --cv` | 五折交叉验证 |
 
 ### 评估与诊断
 
 | 命令 | 功能 |
 |------|------|
-| `python scripts/eval_channels.py` | 逐通道 Recall@100/300 |
-| `python scripts/eval_channels.py --fusion-only` | 仅融合 Recall@300 |
-| `python scripts/validate.py -n 5000 -r 10` | 采样 MAP@12 (10 轮) |
-| `python scripts/validate.py --full` | 全量 MAP@12 |
+| `python scripts/eval.py` | 逐通道 + 融合 Recall@100/300 |
+| `python scripts/eval.py --fusion-only` | 仅融合 Recall |
+| `python scripts/eval.py --ablate` | 通道消融实验 |
+| `python scripts/eval.py --cross-window -n 5000` | 跨窗口泛化评估 |
 | `python scripts/permutation_importance.py -n 3000` | Permutation Importance 特征审计 |
 
 ### 通道与调优
 
 | 命令 | 功能 |
 |------|------|
+| `python scripts/tune.py -t 50` | 召回通道权重调优 (R@500) |
+| `python scripts/tune.py --mode channel-weights -n 50` | 通道权重调优 (MAP@12) |
+| `python scripts/tune.py --mode lgb -s 0.1 -t 50` | LightGBM 超参调优 |
 | `python scripts/sort_channels.py --full` | 8 通道 parquet 按 user_id 排序 |
-| `python scripts/ablate_channels.py` | 通道消融实验 |
-| `python scripts/tune_lgb.py -s 0.1 -t 50` | Optuna LightGBM 超参调优 |
-| `python scripts/tune_recall.py` | 召回通道参数调优 |
 
 ## 规范路由（★）
 
@@ -100,17 +93,16 @@ ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,co
 python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['cooccurrence','price_range','profile','repurchase','rule','trending']; print('OK')"
 
 # 缓存隔离 (eval 脚本不得引用 cache_full)
-grep -rn "cache_full" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py
+grep -rn "cache_full" scripts/eval.py scripts/prepare.py
 # 必须返回空
 
 # eval 脚本 full=True 检查
-grep -rn "full=True\|full = True" scripts/eval_channels.py scripts/tune_recall.py scripts/validate.py
+grep -rn "full=True\|full = True" scripts/eval.py scripts/prepare.py
 # 必须返回空
 
-# 逐通道 Recall → 采样 MAP@12 → 全量 MAP@12
-python scripts/eval_channels.py
-python scripts/validate.py -n 5000 -r 10
-python scripts/validate.py --full
+# 逐通道 Recall → 采样 MAP@12
+python scripts/eval.py
+python scripts/predict.py -n 5000 -r 5
 ```
 
 ## 自进化机制

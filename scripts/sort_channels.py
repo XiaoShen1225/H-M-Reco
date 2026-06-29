@@ -8,7 +8,7 @@ import sys, os, time, pathlib, tempfile, shutil, argparse
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
-from hm_recommender.config import get_cache_dirs
+from hm_recommender.cache import CacheLayout
 from hm_recommender.experiment import ChannelRegistry
 import polars as pl
 
@@ -16,11 +16,11 @@ p = argparse.ArgumentParser()
 p.add_argument("--full", action="store_true", help="操作 cache_full")
 args = p.parse_args()
 
-cache_dirs = get_cache_dirs(full=args.full)
-ch_dir = cache_dirs["channel_cache_dir"]
+layout = CacheLayout.submission() if args.full else CacheLayout.from_env()
+ch_dir = layout.channel_cache_dir
 channels = ChannelRegistry().enabled_names()
 
-print(f"模式: {'cache_full' if args.full else 'cache'}, 通道: {channels}\n")
+print(f"模式: {'cache_full' if args.full else layout.cache_dir}, 通道: {channels}\n")
 
 for ch in channels:
     fpath = pathlib.Path(ch_dir) / f"{ch}.parquet"

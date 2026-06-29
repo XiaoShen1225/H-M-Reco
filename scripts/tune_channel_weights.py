@@ -18,17 +18,17 @@ import polars as pl
 from datetime import timedelta
 
 from hm_recommender.config import (
-    get_cache_dirs, OUTPUT_DIR, RANDOM_SEED, TOP_K,
-    TRAIN_CHUNK_USERS, RECALL_CANDIDATE_LIMIT, LGB_PARAMS,
+    OUTPUT_DIR, RANDOM_SEED, TOP_K,
+    TRAIN_CHUNK_USERS, RECALL_CANDIDATE_LIMIT,
 )
-from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.data.loader import convert_customer_ids
+from hm_recommender.cache import CacheLayout
+from hm_recommender.data import DataContext, TransactionCleaner
 from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
-from hm_recommender.evaluation.cv_utils import load_feature_builder, load_user_id_map, PerWindowFusion
+from hm_recommender.evaluation.cv_utils import load_feature_builder, PerWindowFusion
 from hm_recommender.recall.fusion import MultiRecallFusion, CachedChannel
 from hm_recommender.experiment import ChannelRegistry
-from hm_recommender.pipeline import _predict_loop, _cold_start_fill
+from hm_recommender.pipeline import _predict_loop, _cold_start_fill, _simple_holdout_split
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -61,14 +61,12 @@ def _restore_weights():
 
 print("加载共享数据 ...", flush=True)
 t0 = time.time()
-_articles, _customers, _tx = load_data()
-
 os.environ["HM_CV_CUTOFF_DAYS"] = "0"
-_cd = get_cache_dirs(full=False)
-_s2i = load_user_id_map(_cd["channel_cache_dir"], _cd["feat_store_dir"])
-_customers_int = convert_customer_ids(_customers, _s2i)
-_tx_int = convert_customer_ids(_tx, _s2i)
-del _customers, _tx
+_ctx = DataContext()
+_articles_clean = _ctx.articles_clean
+_customers_clean = _ctx.customers_clean
+_tx_int = _ctx.transactions_raw
+_s2i = _ctx.str_to_int
 
 # 预加载各 cutoff 的通道 parquet
 _CHANNEL_CACHE = {}
@@ -81,34 +79,30 @@ for _c in [0, 7, 14, 21]:
             _cached[_ch] = CachedChannel(_ch, str(_p))
     _CHANNEL_CACHE[_c] = _cached
 
-# 预加载各 cutoff 的 Feature Store + 交易数据
+# 预加载各 cutoff 的 Feature Store + 交易数据（复用 DataContext 的静态清洗结果）
 _MAX_DATE = _tx_int["t_dat"].max()
 _CUTOFF_DATA = {}
 for _c in [0, 7, 14]:
     os.environ["HM_CV_CUTOFF_DAYS"] = str(_c)
-    _cd = get_cache_dirs(full=False)
+    _cd = CacheLayout.from_env()
     _ref = _MAX_DATE - timedelta(days=_c)
     _vs = _ref - timedelta(days=7)
     _ve = _ref
     _h = _tx_int.filter(pl.col("t_dat") < _vs)
     _v = _tx_int.filter((pl.col("t_dat") >= _vs) & (pl.col("t_dat") <= _ve))
     _tc = TransactionCleaner().fit(_h)
-    _cc = CustomerCleaner().fit(_customers_int)
-    _ac = ArticleCleaner().fit(_articles)
-    _c_cl = _cc.transform(_customers_int)
-    _a_cl = _ac.transform(_articles)
     _h_cl = _tc.transform(_h, filter_price=False)
     _v_cl = _tc.transform(_v, filter_price=False)
     _gt = ground_truth_from_transactions(_v_cl)
-    _fb = load_feature_builder(_cd["feat_store_dir"], _a_cl, _c_cl, _h_cl)
+    _fb = load_feature_builder(_cd.feat_store_dir, _articles_clean, _customers_clean, _h_cl)
     _trending = (_h_cl["article_id"].value_counts()
                  .head(max(RECALL_CANDIDATE_LIMIT, 12))["article_id"].to_list())
     _CUTOFF_DATA[_c] = dict(
-        feat_builder=_fb, gt=_gt, v_clean=_v_cl, h_cl=_h_cl, c_cl=_c_cl,
-        trending=_trending, rec_cache_dir=_cd["recall_cache_dir"],
-        feat_store_dir=_cd["feat_store_dir"],
+        feat_builder=_fb, gt=_gt, v_clean=_v_cl, h_cl=_h_cl,
+        trending=_trending, rec_cache_dir=_cd.recall_cache_dir,
+        feat_store_dir=_cd.feat_store_dir,
     )
-    del _tc, _cc, _ac
+    del _tc
 del _tx_int
 gc.collect()
 print(f"  就绪 ({time.time()-t0:.0f}s)")
@@ -161,22 +155,10 @@ def _fuse_and_eval(cutoff, weights):
     samples = sample_builder.build(
         chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
 
-    # 训练/验证切分
-    all_uids = samples["customer_id"].unique().to_list()
-    rng = np.random.RandomState(RANDOM_SEED)
-    rng.shuffle(all_uids)
-    n_val = int(len(all_uids) * 0.1)
-    v_set = set(all_uids[:n_val]) if n_val > 0 else set()
-    t_set = set(all_uids[n_val:]) if n_val > 0 else set(all_uids)
-
+    # 时序训练/验证切分 (R207: 禁止随机切分)
+    train_df, valid_df = _simple_holdout_split(samples, v_clean)
     ranker = LGBMRanker()
-    if v_set:
-        ranker.fit(
-            samples.filter(pl.col("customer_id").is_in(t_set)),
-            samples.filter(pl.col("customer_id").is_in(v_set)),
-            n_models=1)
-    else:
-        ranker.fit(samples, n_models=1)
+    ranker.fit(train_df, valid_df, n_models=1)
 
     # 评估
     eval_ids = sorted(gt_users)
@@ -186,7 +168,7 @@ def _fuse_and_eval(cutoff, weights):
 
     pf = PerWindowFusion(rec_dir, item_pop=cdata["trending"])
     subs, _ = _predict_loop(pf, cdata["feat_builder"], ranker, eval_ids, top_k=TOP_K)
-    subs = _cold_start_fill(subs, _customers_int, cdata["trending"], pf,
+    subs = _cold_start_fill(subs, _customers_clean, cdata["trending"], pf,
                             top_k=TOP_K, target_users=set(eval_ids))
 
     preds = {}
@@ -265,23 +247,8 @@ def main():
         if args.validate:
             print(f"\n{'='*60}")
             print("完整 10 窗口验证")
+            print(f"  请手动执行: train.py --cv  (五折交叉验证)")
             print(f"{'='*60}")
-            # 重建所有融合缓存
-            import subprocess
-            for c in [70, 63, 56, 49, 42, 35, 28, 21, 14, 7, 0]:
-                env = os.environ.copy()
-                env["HM_CV_CUTOFF_DAYS"] = str(c)
-                subprocess.run(
-                    [sys.executable, "scripts/fusion.py", "-f"],
-                    cwd=BASE, env=env,
-                )
-            subprocess.run(
-                [sys.executable, "scripts/run_cv.py", "--skip-build", "--joint",
-                 "--train-windows", "70,63,56,49,42,35,28,21,14,7",
-                 "--eval-windows", "0",
-                 "-n", "5000", "--max-train-users", "20000"],
-                cwd=BASE,
-            )
 
     finally:
         _restore_weights()

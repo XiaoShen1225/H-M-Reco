@@ -57,10 +57,10 @@
 > **规则**：Polars 1.41.2 `collect(streaming=True)` 的哈希 join/group_by 产生非确定性且**可能错误**的结果（重复行、聚合值偏差）。`src/hm_recommender/` 下所有代码 MUST 使用 `collect()`。
 > **原因**：非确定性不只是"每次结果不同"——单次执行也可能产生**逻辑错误**（如 group_by 输出重复 key）。`_precompute()` 若产生重复行，写入 parquet 后会永久污染 Feature Store，导致 downstream join 爆炸（实测：customer_id=0 被重复 154,387 次 → build_pair_features 4600 万行 → segfault）。
 > **检测**：`grep -rn "streaming=True" src/hm_recommender/` 必须返回空（零例外）。
-> **防御**：`prepare_features.py` 完成后 MUST 验证 Feature Store 输出无重复 customer_id（见下 R109a）。
+> **防御**：`prepare.py` 完成后 MUST 验证 Feature Store 输出无重复 customer_id（见下 R109a）。
 
 > **R109a** — Feature Store 输出完整性验证
-> **规则**：`prepare_features.py` 完成后 MUST 验证：
+> **规则**：`prepare.py` 完成后 MUST 验证：
 > 1. `user_stats.parquet` / `user_feat.parquet` 中 `customer_id` 无重复：`df["customer_id"].is_duplicated().sum() == 0`
 > 2. 行数 ≤ customers 表行数（不允许超出）
 > 3. `load_precomputed()` MUST 对 `user_stats` / `user_feat` 执行 `.unique(subset=["customer_id"])` 作为最后防线
@@ -95,19 +95,19 @@
 
 > **R115** — Parquet MUST 按查询键排序以保证 predicate pushdown
 > **规则**：用于 `is_in()` 或范围过滤的 parquet 文件 MUST 在写入时按查询键排序。所有通道 parquet (`{ch}.parquet`, `{ch}_reranked.parquet`) MUST 按 `["user_id", "rank"]` 排序；融合缓存 (`recall_cands.parquet`, `recall_meta.parquet`) MUST 按 `customer_id` 排序。
-> **原因**：未排序的 parquet 上做 `is_in(large_set)` 无法利用 row group min/max 统计做 predicate pushdown，每 chunk 全表扫描 400M 行 → 通道读取 30-50s/chunk。排序后范围过滤只读 ~3.7% row group → 1-2s/channel。`apply_reranker.py` 产出的 `_reranked.parquet` 已是排序的（lexsort by uid），但 `run_recall.py` 产出的原始通道 parquet 需通过 `save_channel_cache_streaming()` 写入时加 `.sort(["user_id", "rank"])`。
+> **原因**：未排序的 parquet 上做 `is_in(large_set)` 无法利用 row group min/max 统计做 predicate pushdown，每 chunk 全表扫描 400M 行 → 通道读取 30-50s/chunk。排序后范围过滤只读 ~3.7% row group → 1-2s/channel。`Pipeline.build_recall()` 产出的原始通道 parquet 需通过写入时加 `.sort(["user_id", "rank"])`。
 > **检测**：`grep -rn "sink_parquet" scripts/recall_channels/_base.py` 确认有 `.sort()` 前缀。
 > **一次性迁移**：`scripts/sort_channels.py --full` 和 `scripts/sort_reranked.py` 可对已有 parquet 原地排序。
 
 > **R116** — 融合范围过滤替代 is_in()
-> **规则**：`fusion.py --full` 和 `rerank_fuse.py` Phase 2 中，对已排序的 parquet 做用户查询时 MUST 使用范围过滤 `(user_id >= min) & (user_id <= max)` 而非 `is_in(set)`。chunk 用户 MUST 按排序顺序切片（`all_users[ci:ci+CHUNK]`）。
+> **规则**：`Pipeline.build_recall()` 全量路径中，对已排序的 parquet 做用户查询时 MUST 使用范围过滤 `(user_id >= min) & (user_id <= max)` 而非 `is_in(set)`。chunk 用户 MUST 按排序顺序切片（`all_users[ci:ci+CHUNK]`）。
 > **原因**：`is_in(50000_set)` 逐行哈希判定，无视 row group 统计 → 全表扫描。范围过滤利用 row group min/max 跳过 96%+ row group → 1-2s vs 30-50s。前提：parquet 已按 R115 排序。
-> **检测**：审查 `fusion.py` 和 `rerank_fuse.py` 全量路径是否使用 `recall_range()` 或 `recall_range_df()`（含范围过滤）而非 `is_in()`。
+> **检测**：审查 `pipeline.py` 全量路径是否使用范围过滤（含范围过滤）而非 `is_in()`。
 
 > **R117** — 融合 RRF 禁止单次 group_by 100M+ 行
-> **规则**：`fusion.py` 或 `rerank_fuse.py` 做 RRF 融合时，禁止对 100M+ 行 DataFrame 做单次 `group_by(["user_id", "article_id"])`。MUST 先按 user_id 分 4 区，各区分开 group_by 后 concat 结果。
-> **原因**：8 通道 × 50K 用户 × budget=300 = 101M 行。单次 group_by 哈希 101M 行 → 5+ 分钟无响应（疑似卡死）。4 分区各 ~25M 行 → 每区 5-10s → 总计 20-40s。`recall_range()` 内部 group_by 仅按 user_id（50K 组），规模可控。
-> **检测**：审查 `fusion.py` full 模式是否有 4 分区循环 + `group_by`。`rerank_fuse.py` Phase 2 同理。
+> **规则**：`Pipeline.build_recall()` 做 RRF 融合时，禁止对 100M+ 行 DataFrame 做单次 `group_by(["user_id", "article_id"])`。MUST 先按 user_id 分 4 区，各区分开 group_by 后 concat 结果。
+> **原因**：8 通道 × 50K 用户 × budget=300 = 101M 行。单次 group_by 哈希 101M 行 → 5+ 分钟无响应（疑似卡死）。4 分区各 ~25M 行 → 每区 5-10s → 总计 20-40s。
+> **检测**：审查 `pipeline.py` build_recall() 是否有 4 分区循环 + `group_by`。
 
 > **R114** — Polars list.eval 禁止 cast 类型转换
 > **规则**：`list.eval(pl.element().cast(...))` 在 Polars 1.41.2 不支持，抛出 `InvalidOperationError`。MUST 在 `implode()` 之前完成列级类型转换和格式化。

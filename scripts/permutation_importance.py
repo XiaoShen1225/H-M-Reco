@@ -17,16 +17,13 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
 
 from hm_recommender.config import (
-    get_cache_dirs, MODEL_PATH, RANDOM_SEED, TOP_K, VISUAL_BACKBONE,
+    MODEL_PATH, RANDOM_SEED, TOP_K, VISUAL_BACKBONE,
 )
-from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
-from hm_recommender.data.loader import convert_customer_ids
-from hm_recommender.recall.user_index import UserIndex
-from hm_recommender.recall.visual_sim import get_visual_service
+from hm_recommender.cache import CacheLayout
+from hm_recommender.data import DataContext
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import LGBMRanker
 from hm_recommender.evaluation import ground_truth_from_transactions, mapk
-from datetime import timedelta
 
 TEMPORAL_FEATURES = {
     "item_sales_7d", "item_sales_14d", "item_sales_30d", "item_sales_60d", "item_sales_90d",
@@ -94,47 +91,23 @@ def main():
     print(f"用户数: {args.users:,}, 打乱次数: {args.repeats}")
     print("=" * 70)
 
-    cache_dirs = get_cache_dirs(full=False)
-    feat_store_dir = cache_dirs["feat_store_dir"]
-    rec_cache_dir = cache_dirs["recall_cache_dir"]
-    ch_cache_dir = cache_dirs["channel_cache_dir"]
-
-    # ── 1. 加载数据 ──
+    # ── 1. 加载数据 (DataContext 一站式) ──
     print("\n[1/5] 加载数据 ...")
     t0 = time.time()
-    articles, customers, transactions = load_data()
-
-    map_path = os.path.join(ch_cache_dir, "user_id_map.json")
-    if not os.path.exists(map_path):
-        map_path = os.path.join(feat_store_dir, "user_id_map.json")
-    with open(map_path) as f:
-        int_to_str = json.load(f)
-    str_to_int = {v: int(k) for k, v in int_to_str.items()}
-    customers = convert_customer_ids(customers, str_to_int)
-    transactions = convert_customer_ids(transactions, str_to_int)
-
-    max_date = transactions["t_dat"].max()
-    valid_start = max_date - timedelta(days=7)
-    history = transactions.filter(pl.col("t_dat") < valid_start)
-    valid = transactions.filter(pl.col("t_dat") >= valid_start)
-    del transactions
-
-    cc = CustomerCleaner().fit(customers)
-    ac = ArticleCleaner().fit(articles)
-    tc = TransactionCleaner().fit(history)
-    c_clean = cc.transform(customers)
-    a_clean = ac.transform(articles)
-    h_clean = tc.transform(history, filter_price=False)
-    v_clean = tc.transform(valid, filter_price=False)
-    gt = ground_truth_from_transactions(v_clean)
+    ctx = DataContext()
+    feat_store_dir = ctx.cache_layout.feat_store_dir
+    rec_cache_dir = ctx.cache_layout.recall_cache_dir
+    gt = ctx.gt
 
     # ── 2. 特征 + 模型 ──
     print("\n[2/5] 加载 Feature Store + 模型 ...")
+    from hm_recommender.recall.visual_sim import get_visual_service
+    from hm_recommender.recall.user_index import UserIndex
     visual_svc = get_visual_service(
-        str(os.path.dirname(rec_cache_dir)), backbone=VISUAL_BACKBONE)
-    user_idx = UserIndex(h_clean)
+        str(ctx.cache_layout.cache_dir), backbone=VISUAL_BACKBONE)
+    user_idx = UserIndex(ctx.history_clean)
     feat_builder = FeatureBuilder.from_cache(
-        feat_store_dir, a_clean, c_clean, h_clean,
+        feat_store_dir, ctx.articles_clean, ctx.customers_clean, ctx.history_clean,
         visual_sim_service=visual_svc, user_index=user_idx)
 
     # 预加载 Feature Store 表到内存

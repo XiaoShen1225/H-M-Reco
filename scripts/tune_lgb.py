@@ -15,13 +15,11 @@ import optuna
 import numpy as np
 import polars as pl
 import lightgbm as lgb
-from datetime import timedelta
-
 from hm_recommender.config import (
-    get_cache_dirs, MODEL_PATH, RANDOM_SEED, LGB_NUM_ROUNDS, LGB_EARLY_STOPPING,
+    MODEL_PATH, RANDOM_SEED, LGB_NUM_ROUNDS, LGB_EARLY_STOPPING,
     DROPPED_FEATURES, ensure_output_dir, TRAIN_CHUNK_USERS, VISUAL_BACKBONE,
 )
-from hm_recommender.data import load_data, CustomerCleaner, ArticleCleaner, TransactionCleaner
+from hm_recommender.data import DataContext
 from hm_recommender.features import FeatureBuilder
 from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
 from hm_recommender.pipeline import _simple_holdout_split
@@ -39,37 +37,29 @@ def parse_args():
 
 
 def prepare_data(sample_frac):
-    """加载数据、清洗、构建特征 — 与 train.py 完全一致的流程"""
+    """加载数据、清洗、构建特征 — 复用 DataContext 一站式数据准备"""
     ensure_output_dir()
-    cache_dirs = get_cache_dirs(full=False)
-    feat_store_dir = cache_dirs["feat_store_dir"]
-    ch_cache_dir = cache_dirs["channel_cache_dir"]
+    ctx = DataContext(sample_frac=sample_frac)
+    cache = ctx.cache_layout
+    feat_store_dir = cache.feat_store_dir
+    ch_cache_dir = cache.channel_cache_dir
 
     assert pathlib.Path(feat_store_dir, "misc.json").exists(), \
-        "Feature Store 不存在，请先运行: python scripts/prepare_features.py"
+        "Feature Store 不存在，请先运行: python scripts/prepare.py"
     assert pathlib.Path(ch_cache_dir).is_dir(), \
-        "通道缓存不存在，请先运行: python scripts/run_recall.py"
+        "通道缓存不存在，请先运行: python scripts/prepare.py"
 
     t0 = time.time()
-    articles, customers, transactions = load_data(sample_frac=sample_frac)
-
-    max_date = transactions["t_dat"].max()
-    valid_start = max_date - timedelta(days=7)
-    history = transactions.filter(pl.col("t_dat") < valid_start)
-    valid = transactions.filter(pl.col("t_dat") >= valid_start)
-
-    cc = CustomerCleaner().fit(customers)
-    ac = ArticleCleaner().fit(articles)
-    tc = TransactionCleaner().fit(history)
-    c_clean = cc.transform(customers)
-    a_clean = ac.transform(articles)
-    h_clean = tc.transform(history, filter_price=False)
-    v_clean = tc.transform(valid, filter_price=False)
+    # DataContext 已完成: 加载 → ID映射 → 清洗 → 时序切分
+    a_clean = ctx.articles_clean
+    c_clean = ctx.customers_clean
+    h_clean = ctx.history_clean
+    v_clean = ctx.valid_clean
 
     print("加载 Feature Store ...")
     from hm_recommender.recall.visual_sim import get_visual_service
     visual_svc = get_visual_service(
-        cache_dirs["cache_dir"], backbone=VISUAL_BACKBONE)
+        str(cache.cache_dir), backbone=VISUAL_BACKBONE)
     user_idx = UserIndex(h_clean)
     feat_builder = FeatureBuilder.from_cache(
         feat_store_dir, a_clean, c_clean, h_clean,
@@ -84,7 +74,7 @@ def prepare_data(sample_frac):
     print("构造训练样本 ...")
     sample_builder = TrainingSampleBuilder(fusion, feat_builder, v_clean)
     samples = sample_builder.build(chunk_users=TRAIN_CHUNK_USERS)
-    train_df, valid_df = _simple_holdout_split(samples, valid)
+    train_df, valid_df = _simple_holdout_split(samples, v_clean)
     del samples
     gc.collect()
 

@@ -204,7 +204,8 @@ class LGBMRanker:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 2
             opts.inter_op_num_threads = 1
-            self._onnx_sessions.append(ort.InferenceSession(p, sess_options=opts))
+            self._onnx_sessions.append(ort.InferenceSession(p, sess_options=opts,
+                                                              providers=['CPUExecutionProvider']))
 
         logger.info(f"ONNX 会话已加载: {len(self._onnx_sessions)} 个模型")
 

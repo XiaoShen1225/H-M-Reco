@@ -127,25 +127,25 @@ MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")
 # 缓存目录（与原始数据隔离，放在 output/ 下）
 
 def get_cache_dirs(full: bool = False):
-    """返回所有缓存路径。full=True → output/cache_full/, full=False → output/cache/
+    """[弃用] 返回缓存路径字典。请改用 CacheLayout。
 
+    full=True → output/cache_full/, full=False → output/cache/
     HM_CV_CUTOFF_DAYS 环境变量不为空时 → output/cache_cv/cutoff_{N}d/
-    用于 CV 滑动窗口离线缓存隔离。
     """
-    cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
-    if cv_cutoff is not None:
-        root = str(pathlib.Path(OUTPUT_DIR) / f"cache_cv/cutoff_{cv_cutoff}d")
+    from .cache import CacheLayout
+    if os.environ.get("HM_CV_CUTOFF_DAYS"):
+        layout = CacheLayout.from_env()
     elif full:
-        root = str(pathlib.Path(OUTPUT_DIR) / "cache_full")
+        layout = CacheLayout.submission()
     else:
-        root = str(pathlib.Path(OUTPUT_DIR) / "cache")
+        layout = CacheLayout.from_window(0)
     return {
-        "cache_dir": root,
-        "feat_store_dir": str(pathlib.Path(root) / "features"),
-        "recall_cache_dir": str(pathlib.Path(root) / "recall"),
-        "channel_cache_dir": str(pathlib.Path(root) / "recall_channels"),
-        "sample_store_dir": str(pathlib.Path(root) / "samples"),
-        "channel_state_dir": str(pathlib.Path(root) / "channels"),
+        "cache_dir": layout.cache_dir,
+        "feat_store_dir": layout.feat_store_dir,
+        "recall_cache_dir": layout.recall_cache_dir,
+        "channel_cache_dir": layout.channel_cache_dir,
+        "sample_store_dir": layout.sample_store_dir,
+        "channel_state_dir": str(pathlib.Path(layout.cache_dir) / "channels"),
     }
 
 CACHE_DIR = str(pathlib.Path(OUTPUT_DIR) / "cache")
@@ -184,21 +184,20 @@ EXPERIMENT_DIR = os.path.join(OUTPUT_DIR, "experiments")
 
 
 def ensure_output_dir():
-    """确保输出和缓存目录存在（同时创建 eval 和 full 两套路径）"""
+    """确保输出和缓存目录存在（eval + full 两套路径）"""
+    from .cache import CacheLayout
     pathlib.Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
-    for full in (False, True):
-        d = get_cache_dirs(full=full)
-        pathlib.Path(d["cache_dir"]).mkdir(parents=True, exist_ok=True)
-        pathlib.Path(d["feat_store_dir"]).mkdir(parents=True, exist_ok=True)
-        pathlib.Path(d["recall_cache_dir"]).mkdir(parents=True, exist_ok=True)
-        pathlib.Path(d["channel_cache_dir"]).mkdir(parents=True, exist_ok=True)
-        pathlib.Path(d["sample_store_dir"]).mkdir(parents=True, exist_ok=True)
-        pathlib.Path(d["channel_state_dir"]).mkdir(parents=True, exist_ok=True)
+    for layout in [CacheLayout.from_window(0), CacheLayout.submission()]:
+        layout.ensure_dirs()
+        pathlib.Path(layout.cache_dir, "channels").mkdir(parents=True, exist_ok=True)
 
 
-def save_version_meta(extra=None, full=False):
-    """保存版本元数据到缓存目录"""
-    path = str(pathlib.Path(get_cache_dirs(full=full)["cache_dir"]) / "version_meta.json")
+def save_version_meta(extra=None, full=False, cache_layout=None):
+    """保存版本元数据到缓存目录。优先使用 cache_layout。"""
+    from .cache import CacheLayout
+    if cache_layout is None:
+        cache_layout = CacheLayout.submission() if full else CacheLayout.from_window(0)
+    path = str(pathlib.Path(cache_layout.cache_dir) / "version_meta.json")
     meta = {
         "pipeline_version": PIPELINE_VERSION,
         "created_at": datetime.datetime.now().isoformat(),
@@ -211,9 +210,12 @@ def save_version_meta(extra=None, full=False):
     return meta
 
 
-def load_version_meta(full=False):
-    """加载版本元数据，缓存失效时返回 None"""
-    path = str(pathlib.Path(get_cache_dirs(full=full)["cache_dir"]) / "version_meta.json")
+def load_version_meta(full=False, cache_layout=None):
+    """加载版本元数据，缓存失效时返回 None。优先使用 cache_layout。"""
+    from .cache import CacheLayout
+    if cache_layout is None:
+        cache_layout = CacheLayout.submission() if full else CacheLayout.from_window(0)
+    path = str(pathlib.Path(cache_layout.cache_dir) / "version_meta.json")
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:

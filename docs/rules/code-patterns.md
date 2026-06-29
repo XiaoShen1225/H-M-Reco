@@ -10,7 +10,7 @@
 ## P0 — 违反导致功能异常
 
 > **R206** — user_id Int32 全管线一致性
-> **规则**：数据加载后所有 parquet 的 `user_id`/`customer_id` 列为 Int32。下游所有代码（fusion.py / training.py / features.py / pipeline.py）MUST 以 `int` 类型操作 user_id，禁止 `str(uid)` 转换。
+> **规则**：数据加载后所有 parquet 的 `user_id`/`customer_id` 列为 Int32。下游所有代码（pipeline.py / recall/fusion.py / features.py）MUST 以 `int` 类型操作 user_id，禁止 `str(uid)` 转换。
 > **原因**：Utf8→Int32 是解决 OOM 的根本方案。混合使用 → join key 不匹配 → 静默丢失数据。
 > **检测**：`grep -rn "str(uid)\|str(u)\|customer_id.*Utf8" src/hm_recommender/` 审查是否有字符串回退。
 
@@ -22,9 +22,9 @@
 > **检测**：审查 `train.py` 和 `pipeline.py` 中的验证切分逻辑，确认标签按时序隔离（前 5 天/后 2 天），而非随机 or 按用户分组。
 
 > **R208** — predict/train MUST 偏移 GT 窗口以兼容 CV 缓存
-> **规则**：当 `HM_CV_CUTOFF_DAYS` 环境变量不为空时，`predict.py` 和 `train.py` MUST 同步偏移 GT 窗口（`max_date - cutoff_days`），与 `get_cache_dirs()` 的 CV 缓存时间切分对齐。仅 `harness.py` 和 `run_cv.py` 已正确处理窗口偏移。
+> **规则**：当 `HM_CV_CUTOFF_DAYS` 环境变量不为空时，`predict.py` 和 `train.py` MUST 通过 `DataContext`（内部使用 `CacheLayout` 的 `cutoff_days` 自动偏移 GT 窗口）确保缓存时间切分对齐。
 > **原因**：不偏移导致：召回候选 + 特征从 CV 缓存读取（预测周 T−1），但 GT 从实际最后 7 天计算（周 T）→ 完全错位 → MAP 虚假低至 0.006。已两次误用，浪费数小时诊断时间。
-> **检测**：审查 `predict.py` 和 `train.py` 中的 `max_date = transactions["t_dat"].max()` 之后是否有 `if cutoff > 0: max_date = max_date - timedelta(days=cutoff)`。
+> **检测**：确认 `DataContext` 的 `_do_temporal_split()` 正确处理 cutoff 偏移。
 
 ## P1 — 违反导致质量问题或技术债务
 
@@ -59,7 +59,7 @@
 > **规则**：每次产出实验结果（调参、消融、基线、通道评估、bug 修复效果等）MUST 追加到 `docs/RESULTS.md`，按时间倒序排列。
 > **格式要求**：命令 + 关键指标 + 结论 + 对比基线（如有）。
 > **原因**：实验记录是项目知识积累的核心资产。丢失任何一次实验记录意味着将来可能重复无效尝试。
-> **检测**：每次运行 `eval_channels.py`、`tune_recall.py`、`validate.py`、`train.py` 等评估脚本后，检查 `docs/RESULTS.md` mtime 是否更新。
+> **检测**：每次运行 `eval.py`、`tune.py`、`train.py` 等评估脚本后，检查 `docs/RESULTS.md` mtime 是否更新。
 
 ## P2 — 模式积累
 
@@ -73,12 +73,12 @@
 
 ### 大数组分批处理 + 断点续传模式
 
-`apply_reranker.py` 采用 memmap + checkpoint 模式处理千万级数组：
+`_predict_loop()` 采用 chunked parquet + checkpoint 模式处理千万级数组：
 
-1. `np.memmap(path, dtype, mode='w+', shape=(n_total,))` 分配落盘数组（不占物理内存）
-2. 每 batch 后 `all_scores.flush()` + 写入 batch 序号到 ckpt.txt
-3. 恢复时读 ckpt.txt → 从断点 batch 继续；空文件/损坏 ckpt 自动删除重来
-4. 完成后清理所有 memmap 和 checkpoint 文件
+1. 每 chunk 写临时 parquet（不累积到内存）
+2. 自适应块大小调整（基于 pairs/user 平均值）
+3. 断点续跑：`--resume-from Submission.parquet` 跳过已完成用户
+4. 最后 concat 所有临时 parquet → 最终输出
 
 ### 实验框架模式
 
@@ -100,12 +100,13 @@ agg = part.group_by(["user_id", "article_id"]).agg([
 
 ### 重排融合一体化模式
 
-生产环境中通道内重排和跨通道融合应在一个脚本中完成，避免重复扫描同一 parquet：
+`Pipeline.build_recall()` 在单次运行中完成通道召回（Phase 1a）和 RRF 融合（Phase 1b），无需独立脚本：
 
 ```
-apply_reranker.py (逐通道) + fusion.py (再次读所有通道)
+旧: apply_reranker.py (逐通道) + fusion.py (再次读所有通道)
   → 8 个通道 parquet 被扫描 2 次 (重排阶段 1 次 + 融合阶段 1 次)
-  → rerank_fuse.py: 每个通道 parquet 只扫描 1 次
-```
 
-Phase 2 融合和 Phase 1 重排可在同一次运行中完成，meta 追踪也嵌入 Phase 2 无需额外扫描。
+新: Pipeline.build_recall()
+  → 每通道 parquet 只写一次，融合时惰性 scan 读取
+  → meta 追踪嵌入融合阶段，无需额外扫描
+```

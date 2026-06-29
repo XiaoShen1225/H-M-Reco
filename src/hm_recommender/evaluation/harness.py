@@ -1,13 +1,14 @@
 """
 统一评估框架 — 数据加载、GT 构建、通道/融合召回评估
 
-参数化 valid_days/ full / k_values，消除各评估脚本中的重复数据加载和 GT 构建。
+参数化 valid_days/ k_values，消除各评估脚本中的重复数据加载和 GT 构建。
 """
 import os, gc
 from datetime import timedelta
 import polars as pl
 
-from ..config import get_cache_dirs, RANDOM_SEED
+from ..config import get_cache_dirs
+from ..cache import CacheLayout
 from ..data.loader import load_data, build_user_id_mapping, convert_customer_ids
 from ..data import TransactionCleaner
 from ..recall.fusion import CachedChannel, MultiRecallFusion
@@ -23,36 +24,50 @@ class EvalHarness:
 
     Parameters
     ----------
-    full : bool — True 使用 cache_full/，False 使用 cache/
+    full : bool — [弃用] 请用 cache_layout 或 ctx
+    cache_layout : CacheLayout — 缓存布局
+    ctx : DataContext — 已加载的数据上下文（避免重复加载）
     valid_days : int — 验证期天数（GT 窗口）
     """
 
-    def __init__(self, full=False, valid_days=7):
-        self.full = full
+    def __init__(self, full=False, valid_days=7, cache_layout=None, ctx=None):
+        if cache_layout is None:
+            if ctx is not None:
+                cache_layout = ctx.cache_layout
+            else:
+                cache_layout = CacheLayout.submission() if full else CacheLayout.from_env()
+        self.cache_layout = cache_layout
         self.valid_days = valid_days
-        cache_dirs = get_cache_dirs(full=full)
-        self.channel_cache_dir = cache_dirs["channel_cache_dir"]
-        self.recall_cache_dir = cache_dirs["recall_cache_dir"]
-        self.feat_store_dir = cache_dirs.get("feat_store_dir")
+        self.channel_cache_dir = cache_layout.channel_cache_dir
+        self.recall_cache_dir = cache_layout.recall_cache_dir
+        self.feat_store_dir = cache_layout.feat_store_dir
 
-        # 一次性加载数据
-        self.articles, self.customers, self.trans = load_data()
-        _, self.str_to_int = build_user_id_mapping(self.customers)
-        self.trans = convert_customer_ids(self.trans, self.str_to_int)
+        if ctx is not None:
+            # 复用已有 DataContext，不重复加载数据
+            self.articles = ctx.articles_clean
+            self.customers = ctx.customers_clean
+            self.md = ctx.history_clean["t_dat"].max()
+            self.gt = ctx.gt
+            self.gt_users = ctx.gt_users or []
+        else:
+            # 独立数据加载路径（向后兼容）
+            self.articles, self.customers, self.trans = load_data()
+            _, self.str_to_int = build_user_id_mapping(self.customers)
+            self.trans = convert_customer_ids(self.trans, self.str_to_int)
 
-        # GT 构建
-        self.md = self.trans["t_dat"].max()
-        # HM_CV_CUTOFF_DAYS: CV 滑动窗口 max_date 前移
-        _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
-        if _cv_cutoff is not None and not full:
-            self.md = self.md - timedelta(days=int(_cv_cutoff))
-        self.v_start = self.md - timedelta(days=valid_days)
-        self.history = self.trans.filter(pl.col("t_dat") < self.v_start)
-        self.valid = self.trans.filter(
-            (pl.col("t_dat") >= self.v_start) & (pl.col("t_dat") <= self.md))
-        self.gt = ground_truth_from_transactions(self.valid)
-        self.gt_users = list(self.gt.keys())
-        logger.info(f"  GT: {len(self.gt_users):,} 用户 (valid_days={valid_days})")
+            # GT 构建
+            self.md = self.trans["t_dat"].max()
+            if not cache_layout.is_submission:
+                cutoff = cache_layout.cutoff_days or 0
+                if cutoff > 0:
+                    self.md = self.md - timedelta(days=cutoff)
+            self.v_start = self.md - timedelta(days=valid_days)
+            self.history = self.trans.filter(pl.col("t_dat") < self.v_start)
+            self.valid = self.trans.filter(
+                (pl.col("t_dat") >= self.v_start) & (pl.col("t_dat") <= self.md))
+            self.gt = ground_truth_from_transactions(self.valid)
+            self.gt_users = list(self.gt.keys())
+            logger.info(f"  GT: {len(self.gt_users):,} 用户 (valid_days={valid_days})")
 
         self._feat_builder = None
         self._registry = None
@@ -125,15 +140,21 @@ class EvalHarness:
 
     # ── FeatureBuilder（给 rerank_eval 等需要特征的脚本用）──
 
-    def build_feature_builder(self):
-        """构建 FeatureBuilder 实例（从 FeatureStore 缓存加载）。"""
+    def build_feature_builder(self, articles_clean=None, history_clean=None):
+        """构建 FeatureBuilder 实例（从 FeatureStore 缓存加载）。
+
+        若传了 articles_clean/history_clean 则复用，否则用 self.articles / self.history。
+        """
         if self._feat_builder is not None:
             return self._feat_builder
 
         from ..features import FeatureBuilder
 
+        art = articles_clean if articles_clean is not None else self.articles
+        hist = history_clean if history_clean is not None else (
+            getattr(self, 'history', None) or getattr(self, 'history_clean', None))
         self._feat_builder = FeatureBuilder.from_cache(
-            self.feat_store_dir, self.articles, self.customers, self.history)
+            self.feat_store_dir, art, self.customers, hist)
         return self._feat_builder
 
     # ── 便捷属性 ──
