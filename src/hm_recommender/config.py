@@ -38,10 +38,7 @@ RECALL_CANDIDATE_LIMIT = 500  # 每人最终候选数（融合后取 top N）
 VISUAL_BACKBONE = "vit_b16"
 # ── 负采样比例 ────────────────────────────────────────
 # 实际负样本数受候选池大小隐式约束
-# (n_neg = min(max(MIN_PER_USER, n_pos × RATIO), len(neg_pool)) ≤ RECALL_CANDIDATE_LIMIT)
-NEG_SAMPLING_RATIO = 30   # 正:负 采样的目标乘数，目标比例 1:30
-NEG_MIN_PER_USER = 30     # 每用户最少负样本数
-MAX_NEG_PER_USER = 500    # 每用户最大负样本数（覆盖全部 500 候选）
+NEG_SAMPLING_RATIO = 20   # 正:负 采样的目标乘数
 
 # ── 硬件资源 ──────────────────────────────────────────
 # CPU 线程数（None=自动检测，建议笔记本设 4~6 避免卡顿）
@@ -68,7 +65,6 @@ LGB_PARAMS = {
     "random_state": RANDOM_SEED,
     "eval_at": [12],
 }
-LGB_ENSEMBLE_MODELS = 5
 if CPU_NUM_THREADS:
     LGB_PARAMS["num_threads"] = CPU_NUM_THREADS
 
@@ -120,7 +116,6 @@ DROPPED_FEATURES = {
 LGB_NUM_ROUNDS = 1500
 LGB_EARLY_STOPPING = 15
 TRAIN_CHUNK_USERS = 15000  # 训练阶段每块用户数 (30000 OOM, 5000 偏慢)
-VALID_SPLIT_RATIO = 0.2  # 训练时预留的验证用户比例 (0.0=全部训练, 0.2=80/20 split)
 MODEL_PATH = str(pathlib.Path(OUTPUT_DIR) / "lgb_model.txt")
 
 # ── 离线预处理中间产物 ──────────────────────────────────
