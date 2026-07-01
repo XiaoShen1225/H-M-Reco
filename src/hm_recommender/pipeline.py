@@ -977,20 +977,11 @@ class Pipeline:
             print(f"  {k}: {v:.6f}" if isinstance(v, float) else f"  {k}: {v}")
         return eval_info
 
-    def train_joint(self, train_cutoffs=None, val_cutoff=None, sample_frac=None,
-                    best_iter=None):
-        """多窗口联合训练 — 参照银牌方案 (ranker_model.py)。
+    def train_joint(self, train_cutoffs=None, sample_frac=None):
+        """多窗口联合训练。
 
-        训练窗口的 valid 周 100% 作为训练 label（不再 75/25 切）。
-        val_cutoff 窗口的 valid 周 100% 作为验证集。
-        val_cutoff=None 时全部窗口进训练（提交模式，用 best_iter 控制早停）。
-
-        Parameters
-        ----------
-        train_cutoffs : list[int] — 训练窗口列表，默认 [70,63,56,49,42,35,28,21,14,7]
-        val_cutoff : int | None — 验证窗口 (None=无验证, 全部训练)
-        sample_frac : float — 采样比例
-        best_iter : int | None — 固定轮数 (None=early_stopping 自动)
+        训练窗口的 valid 周 100% 作为训练 label，
+        最小 cutoff 窗口的 valid 周 100% 作为验证集（自动早停）。
         """
         from .data import DataContext
         from .cache import CacheLayout
@@ -998,6 +989,8 @@ class Pipeline:
 
         if train_cutoffs is None:
             train_cutoffs = [70, 63, 56, 49, 42, 35, 28, 21, 14, 7]
+
+        val_cutoff = min(train_cutoffs)  # 最小窗口自动做验证
 
         all_train_parts = []
         all_val_parts = []
@@ -1014,7 +1007,6 @@ class Pipeline:
                 ctx.customers_clean,
                 ctx.history_clean)
 
-            # 银牌方案: 训练窗口 100% label 进训练, 验证窗口 100% label 进验证
             is_val = (cutoff == val_cutoff)
             valid_train = None if is_val else ctx.valid_clean
             valid_val = ctx.valid_clean if is_val else None
@@ -1073,8 +1065,7 @@ class Pipeline:
               f"正样本={train_df['label'].sum():,} ({time.time()-t_total:.0f}s)")
 
         ranker = LGBMRanker()
-        eval_info = ranker.fit(train_df, valid_df, group_col="query_key",
-                               num_boost_round=best_iter)
+        eval_info = ranker.fit(train_df, valid_df, group_col="query_key")
         self._ranker = ranker
         ranker.save(MODEL_PATH)
         print(f"模型已保存: {MODEL_PATH}")
