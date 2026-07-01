@@ -10,10 +10,11 @@ import polars as pl
 from .config import (
     RANDOM_SEED, TOP_K, OUTPUT_DIR,
     MODEL_PATH, ensure_output_dir, RECALL_CANDIDATE_LIMIT,
-    TRAIN_CHUNK_USERS, LGB_ENSEMBLE_MODELS,
+    TRAIN_CHUNK_USERS,
 )
 from .recall.fusion import MultiRecallFusion
 from .features import FeatureBuilder
+from .bpr_feature import add_bpr_score
 from .models import TrainingSampleBuilder, LGBMRanker
 from .evaluation import ground_truth_from_transactions, mapk, recall_at_k, cv_significance_test
 from .experiment import ChannelRegistry
@@ -25,6 +26,15 @@ logger = get_logger(__name__)
 # ═══════════════════════════════════════════════════════════════
 # 公共辅助函数
 # ═══════════════════════════════════════════════════════════════
+
+def _add_bpr_score(df, layout):
+    """BPR 特征包装: 缓存不可用时静默跳过"""
+    import pathlib
+    cache_dir = pathlib.Path(layout.feat_store_dir, "bpr")
+    if (cache_dir / "bpr_factors.npz").exists():
+        return add_bpr_score(df, layout)
+    return df
+
 
 def _temporal_holdout_split(samples: pl.DataFrame, valid_txn: pl.DataFrame, holdout_frac: float = 0.5, min_valid: int = 100) -> tuple[pl.DataFrame, pl.DataFrame]:
     """时间维度训练/验证切分：验证期后 20% 天数仅在后期的用户作为验证集
@@ -197,7 +207,8 @@ def _rerank_channels_batched(channel_results, feat_builder, channel_rerankers):
 
 def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12,
                   chunk_users: int = None, channel_rerankers: dict | None = None,
-                  save_reranked_dir: str | None = None
+                  save_reranked_dir: str | None = None,
+                  bpr_cache_dir = None,
                   ) -> tuple[list[dict], int]:
     """分块召回+预测：逐通道召回 → 批量重排 → 融合 → 精排 → top-12
 
@@ -297,6 +308,9 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         # ── Phase 4: 全特征 + 精排 ──
         t_feat = time.time()
         feats = feat_builder.build_pair_features(pairs, recall_meta=recall_meta)
+        if bpr_cache_dir is not None:
+            from .bpr_feature import compute_bpr_column
+            feats = feats.with_columns(compute_bpr_column(pairs, bpr_cache_dir))
         logger.info(f"    构建特征 ({len(pairs):,} pairs, {chunk_end-pos} users)..."
                     f" {time.time()-t_feat:.1f}s")
 
@@ -566,7 +580,7 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True, ctx=None):
 
         t_train = time.time()
         ranker = LGBMRanker()
-        eval_info = ranker.fit(train_df, valid_df, n_models=LGB_ENSEMBLE_MODELS)
+        eval_info = ranker.fit(train_df, valid_df)
         logger.info(f"  模型训练: {time.time()-t_train:.1f}s (iter={eval_info.get('best_iteration', '?')})")
 
         # MAP@12: 在验证集上评估最终排序质量
@@ -723,101 +737,108 @@ class Pipeline:
 
     # ── Phase 1: 召回 ──────────────────────────────────────
 
-    def build_recall(self, force=False, n_users=None):
-        """构建通道召回 + RRF 融合缓存。
-
-        替代 scripts/run_recall.py + scripts/fusion.py 两步走。
-        """
-        import os as _os, shutil as _shutil
+    def _recall_setup(self):
+        """召回公共准备：通道注册、预算、权重、目标用户、通道实例。"""
+        import os as _os
         ch_cache_dir = self.cache.channel_cache_dir
         rec_cache_dir = self.cache.recall_cache_dir
         pathlib.Path(ch_cache_dir).mkdir(parents=True, exist_ok=True)
         pathlib.Path(rec_cache_dir).mkdir(parents=True, exist_ok=True)
 
         registry = ChannelRegistry()
-        disabled = self._disabled
-        if disabled:
-            registry.disable(disabled)
+        if self._disabled:
+            registry.disable(self._disabled)
         channels_enabled = registry.enabled_names()
         budgets = registry.get_budgets()
         weights = registry.get_weights()
 
-        # ── 确定目标用户 ──
         if self.cache.is_submission:
             target_users = self.ctx.all_customer_ids
-            if n_users:
-                rng = np.random.RandomState(RANDOM_SEED)
-                target_users = sorted(
-                    rng.choice(target_users, size=min(n_users, len(target_users)),
-                              replace=False).tolist())
         else:
             target_users = self.ctx.gt_users
-            if n_users:
-                target_users = target_users[:n_users]
 
-        print(f"  目标用户: {len(target_users):,}")
-
-        # ── Phase 1a: 逐通道召回 → 写 parquet ──
         channels = registry.build_all(
             articles=self.ctx.articles_clean,
             history=self.ctx.history_clean,
             user_index=self.ctx.user_index,
             customers=self.ctx.customers_clean,
         )
+        return ch_cache_dir, rec_cache_dir, channels_enabled, budgets, weights, target_users, channels
+
+    def build_recall_channels(self, force=False):
+        """Phase 1a: 逐通道召回 → per-channel parquet。"""
+        import os as _os
+        ch_cache_dir, _, channels_enabled, budgets, weights, target_users, channels = self._recall_setup()
+        print(f"  目标用户: {len(target_users):,}")
 
         all_cached = all(
             _os.path.exists(_os.path.join(ch_cache_dir, f"{ch}.parquet"))
             for ch in channels_enabled)
         if all_cached and not force:
             print("  所有通道缓存已存在，跳过 (force=True 强制重建)")
-        else:
-            # 大用户量时分块召回+写入，避免 rows list OOM (R107)
-            WRITE_CHUNK = 20000 if self.cache.is_submission else len(target_users)
-            for ch_name in channels_enabled:
-                ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
-                if not force and _os.path.exists(ch_path):
-                    continue
-                channel = channels[ch_name]
-                budget = budgets.get(ch_name, 300)
-                t0 = time.time()
-                n_with = 0
-                part_paths = []
-                for ci in range(0, len(target_users), WRITE_CHUNK):
-                    chunk = target_users[ci:ci + WRITE_CHUNK]
-                    result = channel.recall_many(chunk, k=budget)
-                    n_with += sum(1 for v in result.values() if v)
-                    rows = []
-                    for uid in chunk:
-                        aids = result.get(uid, [])
-                        for rank, aid in enumerate(aids):
-                            rows.append({"user_id": int(uid), "article_id": int(aid), "rank": rank})
-                    if rows:
-                        part_path = _os.path.join(ch_cache_dir,
-                            f"{ch_name}_{ci//WRITE_CHUNK:05d}.tmp.parquet")
-                        pl.DataFrame(rows).write_parquet(part_path)
-                        part_paths.append(part_path)
-                    del result, rows
-                elapsed = time.time() - t0
-                print(f"  {ch_name:20s}: {n_with:,}/{len(target_users):,} ({elapsed:.1f}s)")
-                if part_paths:
-                    pl.scan_parquet(part_paths).sink_parquet(
-                        ch_path, compression="zstd")
-                    for pp in part_paths:
-                        _os.remove(pp)
-                else:
-                    pl.DataFrame(
-                        {"user_id": [], "article_id": [], "rank": []},
-                        schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32}
-                    ).write_parquet(ch_path)
+            return self
 
-        # ── Phase 1b: RRF 融合 → recall_cands.parquet + recall_meta.parquet ──
+        WRITE_CHUNK = 20000 if self.cache.is_submission else len(target_users)
+        for ch_name in channels_enabled:
+            ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
+            if not force and _os.path.exists(ch_path):
+                continue
+            channel = channels[ch_name]
+            budget = budgets.get(ch_name, 300)
+            t0 = time.time()
+            n_with = 0
+            part_paths = []
+            for ci in range(0, len(target_users), WRITE_CHUNK):
+                chunk = target_users[ci:ci + WRITE_CHUNK]
+                result = channel.recall_many(chunk, k=budget)
+                n_with += sum(1 for v in result.values() if v)
+                rows = []
+                for uid in chunk:
+                    aids = result.get(uid, [])
+                    for rank, aid in enumerate(aids):
+                        rows.append({"user_id": int(uid), "article_id": int(aid), "rank": rank})
+                if rows:
+                    part_path = _os.path.join(ch_cache_dir,
+                        f"{ch_name}_{ci//WRITE_CHUNK:05d}.tmp.parquet")
+                    pl.DataFrame(rows).write_parquet(part_path)
+                    part_paths.append(part_path)
+                del result, rows
+            elapsed = time.time() - t0
+            print(f"  {ch_name:20s}: {n_with:,}/{len(target_users):,} ({elapsed:.1f}s)")
+            if part_paths:
+                pl.scan_parquet(part_paths).sink_parquet(
+                    ch_path, compression="zstd")
+                for pp in part_paths:
+                    _os.remove(pp)
+            else:
+                pl.DataFrame(
+                    {"user_id": [], "article_id": [], "rank": []},
+                    schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32}
+                ).write_parquet(ch_path)
+
+        print("  通道召回完成")
+        return self
+
+    def build_recall_fusion(self, force=False):
+        """Phase 1b: RRF 融合 → recall_cands.parquet + recall_meta.parquet。
+
+        前置: build_recall_channels() 已写入各通道 parquet。
+        """
+        import os as _os, shutil as _shutil
+        ch_cache_dir, rec_cache_dir, channels_enabled, budgets, weights, _, _ = self._recall_setup()
+
+        cands_path = _os.path.join(rec_cache_dir, "recall_cands.parquet")
+        meta_path = _os.path.join(rec_cache_dir, "recall_meta.parquet")
+        if _os.path.exists(cands_path) and _os.path.exists(meta_path) and not force:
+            print("  融合缓存已存在，跳过 (force=True 强制重建)")
+            return self
+
         all_users = sorted(
             pl.scan_parquet(_os.path.join(ch_cache_dir, f"{channels_enabled[0]}.parquet"))
             .select("user_id").unique().collect()["user_id"].to_list())
         print(f"  融合用户: {len(all_users):,}")
 
         if self.cache.is_submission:
-            # 分块向量化 RRF 融合（含完整 recall_meta）
             CHUNK = 10000
             from .recall.fusion import MultiRecallFusion as _MRF
             tmpdir = pathlib.Path(rec_cache_dir) / "_tmp_parts"
@@ -862,11 +883,9 @@ class Pipeline:
                     meta_parts.append(str(tmpdir / f"meta_{ci//CHUNK:05d}.parquet"))
 
             if cand_parts:
-                pl.scan_parquet(cand_parts).sink_parquet(
-                    _os.path.join(rec_cache_dir, "recall_cands.parquet"), compression="zstd")
+                pl.scan_parquet(cand_parts).sink_parquet(cands_path, compression="zstd")
             if meta_parts:
-                pl.scan_parquet(meta_parts).sink_parquet(
-                    _os.path.join(rec_cache_dir, "recall_meta.parquet"), compression="zstd")
+                pl.scan_parquet(meta_parts).sink_parquet(meta_path, compression="zstd")
             _shutil.rmtree(str(tmpdir), ignore_errors=True)
         else:
             fusion = MultiRecallFusion.from_channel_caches(
@@ -876,8 +895,12 @@ class Pipeline:
             fusion.save_recall_cache(all_users, rec_cache_dir, cands_dict=cands, recall_meta=rec_meta)
             del fusion, cands, rec_meta
 
-        print("  召回缓存构建完成")
+        print("  融合缓存完成")
         return self
+
+    def build_recall(self, force=False, n_users=None):
+        """构建通道召回 + RRF 融合缓存（= channels + fusion 两步合一）。"""
+        return self.build_recall_channels(force=force).build_recall_fusion(force=force)
 
     # ── Phase 2: 特征 ──────────────────────────────────────
 
@@ -906,7 +929,7 @@ class Pipeline:
 
     # ── Phase 3: 训练 ──────────────────────────────────────
 
-    def train(self, sample_frac=None, n_models=LGB_ENSEMBLE_MODELS):
+    def train(self, sample_frac=None):
         """训练 LightGBM ranker。返回 eval_info dict。"""
         from .evaluation.cv_utils import load_feature_builder as _lfb
 
@@ -944,7 +967,114 @@ class Pipeline:
             val_samples = None
 
         ranker = LGBMRanker()
-        eval_info = ranker.fit(train_samples, val_samples, n_models=n_models)
+        eval_info = ranker.fit(train_samples, val_samples)
+        self._ranker = ranker
+        ranker.save(MODEL_PATH)
+        print(f"模型已保存: {MODEL_PATH}")
+
+        for k in sorted(eval_info.keys()):
+            v = eval_info[k]
+            print(f"  {k}: {v:.6f}" if isinstance(v, float) else f"  {k}: {v}")
+        return eval_info
+
+    def train_joint(self, train_cutoffs=None, val_cutoff=None, sample_frac=None,
+                    best_iter=None):
+        """多窗口联合训练 — 参照银牌方案 (ranker_model.py)。
+
+        训练窗口的 valid 周 100% 作为训练 label（不再 75/25 切）。
+        val_cutoff 窗口的 valid 周 100% 作为验证集。
+        val_cutoff=None 时全部窗口进训练（提交模式，用 best_iter 控制早停）。
+
+        Parameters
+        ----------
+        train_cutoffs : list[int] — 训练窗口列表，默认 [70,63,56,49,42,35,28,21,14,7]
+        val_cutoff : int | None — 验证窗口 (None=无验证, 全部训练)
+        sample_frac : float — 采样比例
+        best_iter : int | None — 固定轮数 (None=early_stopping 自动)
+        """
+        from .data import DataContext
+        from .cache import CacheLayout
+        from .evaluation.cv_utils import load_feature_builder as _lfb
+
+        if train_cutoffs is None:
+            train_cutoffs = [70, 63, 56, 49, 42, 35, 28, 21, 14, 7]
+
+        all_train_parts = []
+        all_val_parts = []
+        t_total = time.time()
+
+        for cutoff in train_cutoffs:
+            t0 = time.time()
+            layout = CacheLayout.from_window(cutoff)
+            ctx = DataContext(sample_frac=sample_frac, cache_layout=layout)
+
+            feat_builder = _lfb(
+                layout.feat_store_dir,
+                ctx.articles_clean,
+                ctx.customers_clean,
+                ctx.history_clean)
+
+            # 银牌方案: 训练窗口 100% label 进训练, 验证窗口 100% label 进验证
+            is_val = (cutoff == val_cutoff)
+            valid_train = None if is_val else ctx.valid_clean
+            valid_val = ctx.valid_clean if is_val else None
+
+            cands_path = pathlib.Path(layout.recall_cache_dir, "recall_cands.parquet")
+            meta_path = pathlib.Path(layout.recall_cache_dir, "recall_meta.parquet")
+            cands_lazy = pl.scan_parquet(str(cands_path))
+            meta_lazy = pl.scan_parquet(str(meta_path)) if meta_path.exists() else None
+
+            # 训练样本 (含该窗口完整 valid 周)
+            if valid_train is not None:
+                tb = TrainingSampleBuilder(None, feat_builder, valid_train)
+                samples = tb.build(
+                    chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
+                samples = _add_bpr_score(samples, layout)
+                samples = samples.with_columns(
+                    pl.concat_str([
+                        pl.col("customer_id").cast(pl.Utf8),
+                        pl.lit(f"_{cutoff}")
+                    ]).alias("query_key")
+                )
+                all_train_parts.append(samples)
+                print(f"  [{cutoff}d] train={samples.height:,}, pos={samples['label'].sum()}, "
+                      f"users={samples['customer_id'].n_unique():,}, {time.time()-t0:.0f}s")
+            else:
+                print(f"  [{cutoff}d] 跳过训练, 用作验证", flush=True)
+
+            # 验证样本 (仅 val_cutoff 窗口, 完整 week)
+            if valid_val is not None:
+                vb = TrainingSampleBuilder(None, feat_builder, valid_val)
+                val_samples = vb.build(
+                    chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
+                val_samples = _add_bpr_score(val_samples, layout)
+                val_samples = val_samples.with_columns(
+                    pl.concat_str([
+                        pl.col("customer_id").cast(pl.Utf8),
+                        pl.lit(f"_{cutoff}")
+                    ]).alias("query_key")
+                )
+                all_val_parts.append(val_samples)
+                print(f"  [{cutoff}d] val={val_samples.height:,}, pos={val_samples['label'].sum()}")
+
+            del ctx, feat_builder, valid_train, valid_val
+            gc.collect()
+
+        train_df = pl.concat(all_train_parts)
+        del all_train_parts
+        gc.collect()
+
+        valid_df = pl.concat(all_val_parts) if all_val_parts else None
+        del all_val_parts
+        gc.collect()
+
+        print(f"\n联合训练集: {train_df.height:,} 行, "
+              f"用户-窗口={train_df['query_key'].n_unique():,}, "
+              f"正样本={train_df['label'].sum():,} ({time.time()-t_total:.0f}s)")
+
+        ranker = LGBMRanker()
+        eval_info = ranker.fit(train_df, valid_df, group_col="query_key",
+                               num_boost_round=best_iter)
         self._ranker = ranker
         ranker.save(MODEL_PATH)
         print(f"模型已保存: {MODEL_PATH}")
@@ -972,7 +1102,7 @@ class Pipeline:
 
     # ── Phase 4: 预测 (eval / submit 统一入口) ──────────
 
-    def _predict_common(self):
+    def _predict_common(self, model_path=None):
         """预测公共准备：加载特征构建器、模型、热门兜底、PerWindowFusion。"""
         if self._feat_builder is None:
             from .evaluation.cv_utils import load_feature_builder as _lfb
@@ -983,17 +1113,29 @@ class Pipeline:
                 self.ctx.history_clean)
 
         if self._ranker is None:
-            self._ranker = LGBMRanker().load(MODEL_PATH)
+            self._ranker = LGBMRanker().load(model_path or MODEL_PATH)
 
         trending = (
             self.ctx.history_clean["article_id"].value_counts()
             .head(12)["article_id"].to_list())
 
+        # ── 释放 predict 阶段不需要的大对象（~750 MB 回收）──
+        # UserIndex 已将购买历史提取为 numpy，history_clean 不再需要
+        self.ctx.history_clean = None
+        # customers_clean: eval 模式不需要（_cold_start_fill 有 target_users），
+        # 但 submit 模式 _predict_submit_impl 需要 all_customer_ids
+        if not self.cache.is_submission:
+            self.ctx.customers_clean = None
+        # str_to_int dict (~110 MB): 仅 submission 输出时需 int_to_str，eval 完全不需要
+        if not self.cache.is_submission and self.ctx.str_to_int is not None:
+            self.ctx.str_to_int = None
+        import gc; gc.collect()
+
         from .evaluation.cv_utils import PerWindowFusion
         fusion = PerWindowFusion(self.cache.recall_cache_dir, item_pop=trending)
         return trending, fusion
 
-    def predict(self, n_users=None, n_rounds=1, resume_from=None):
+    def predict(self, n_users=None, n_rounds=1, resume_from=None, model_path=None):
         """统一预测入口。
 
         模式由 DataContext / CacheLayout 的 is_submission 自动决定：
@@ -1005,8 +1147,9 @@ class Pipeline:
         n_users : int | None — eval 用户数 (None=全体验证买家)
         n_rounds : int — 多轮采样评估 (不同 seed，报告 mean±std)
         resume_from : str | None — submission 断点续跑路径
+        model_path : str | None — 模型路径 (默认 MODEL_PATH)
         """
-        trending, fusion = self._predict_common()
+        trending, fusion = self._predict_common(model_path)
 
         if self.cache.is_submission:
             return self._predict_submit_impl(fusion, trending, resume_from)
@@ -1028,7 +1171,8 @@ class Pipeline:
                 print(f"\n--- Round {rd+1}/{n_rounds} (seed={seed}, {len(eval_ids):,} 用户) ---")
 
             submissions_list, _ = _predict_loop(
-                fusion, self._feat_builder, self._ranker, eval_ids, top_k=TOP_K)
+                fusion, self._feat_builder, self._ranker, eval_ids, top_k=TOP_K,
+                bpr_cache_dir=self.cache)
             submissions_list = _cold_start_fill(
                 submissions_list, self.ctx.customers_clean, trending, fusion,
                 top_k=TOP_K, target_users=set(eval_ids))
@@ -1054,7 +1198,7 @@ class Pipeline:
 
         test_path = f"{OUTPUT_DIR}/test.csv"
         test_sub = [
-            {**s, "customer_id": self.ctx.int_to_str.get(s["customer_id"], str(s["customer_id"]))}
+            {**s, "customer_id": self.ctx.int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
             for s in submissions_list]
         pl.DataFrame(test_sub).write_csv(test_path)
         print(f"test.csv: {test_path}")
@@ -1086,7 +1230,8 @@ class Pipeline:
 
         print("  进入 predict loop...", flush=True)
         submissions_list, _ = _predict_loop(
-            fusion, self._feat_builder, self._ranker, all_users, top_k=TOP_K)
+            fusion, self._feat_builder, self._ranker, all_users, top_k=TOP_K,
+            bpr_cache_dir=self.cache)
         print(f"  predict loop 完成, {len(submissions_list):,} 用户", flush=True)
 
         submissions_list = _cold_start_fill(
@@ -1095,7 +1240,7 @@ class Pipeline:
         submissions_list = prev_submissions + submissions_list
 
         sub_list_str = [
-            {**s, "customer_id": self.ctx.int_to_str.get(s["customer_id"], str(s["customer_id"]))}
+            {**s, "customer_id": self.ctx.int_to_str.get(str(s["customer_id"]), str(s["customer_id"]))}
             for s in submissions_list]
         sub_df = pl.DataFrame(sub_list_str)
 
