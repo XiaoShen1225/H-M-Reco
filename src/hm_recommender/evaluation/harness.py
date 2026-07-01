@@ -111,8 +111,8 @@ class EvalHarness:
     def evaluate_fusion(self, budgets=None, weights=None, channels=None, k_values=(100, 300)):
         """评估融合召回。优先读 recall_cands.parquet 缓存，无缓存时实时融合。"""
         cands_cache = os.path.join(self.recall_cache_dir, "recall_cands.parquet")
-        if os.path.exists(cands_cache):
-            # 读取预计算缓存
+        # 消融/自定义权重时跳过预计算缓存，实时融合
+        if os.path.exists(cands_cache) and budgets is None and weights is None:
             df = pl.read_parquet(cands_cache).filter(
                 pl.col("customer_id").is_in(self.gt_users))
             fused = {}

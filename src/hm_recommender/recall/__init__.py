@@ -29,6 +29,7 @@ __all__ = [
 _heavy = {
     "cooccurrence": ("CooccurrenceRecall", "numba"),
     "als": ("ALSRecall", "implicit"),
+    "bpr": ("BPRRecall", "implicit"),
     "two_tower": ("TwoTowerRecall", "torch"),
     "content": ("ContentBasedRecall", "sentence_transformers"),
     "visual": ("VisualRecall", "torch torchvision"),

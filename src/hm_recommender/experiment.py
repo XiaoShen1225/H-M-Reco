@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import pathlib
+import sys
 import time
 import datetime
 from dataclasses import dataclass, field
@@ -116,6 +117,13 @@ class ChannelRegistry:
             "kwargs": {"user_index": None},
             "budget": 300, "weight": 5, "enabled": False,
         },
+        "bpr": {
+            "module": "hm_recommender.recall.bpr",
+            "class": "BPRRecall",
+            "args": ["articles", "history"],
+            "kwargs": {"user_index": None},
+            "budget": 300, "weight": 1, "enabled": False,
+        },
         "two_tower": {
             "module": "hm_recommender.recall.two_tower",
             "class": "TwoTowerRecall",
@@ -206,10 +214,14 @@ class ChannelRegistry:
         from .recall.global_hot import GlobalHotRecall
         from .recall.profile import UserProfileRecall
         from .recall.repurchase import RepurchaseRecall
-        from .recall.cooccurrence import CooccurrenceRecall
+        try:
+            from .recall.cooccurrence import CooccurrenceRecall
+        except ImportError:
+            CooccurrenceRecall = None
         from .recall.item_attribute import ItemAttributeRecall
         from .recall.trending import TrendingRecall
         from .recall.als import ALSRecall
+        from .recall.bpr import BPRRecall
         from .recall.two_tower import TwoTowerRecall
         from .recall.content import ContentBasedRecall
         from .recall.geo import GeoBasedRecall
@@ -228,6 +240,7 @@ class ChannelRegistry:
             "ItemAttributeRecall": ItemAttributeRecall,
             "TrendingRecall": TrendingRecall,
             "ALSRecall": ALSRecall,
+            "BPRRecall": BPRRecall,
             "TwoTowerRecall": TwoTowerRecall,
             "ContentBasedRecall": ContentBasedRecall,
             "GeoBasedRecall": GeoBasedRecall,
@@ -244,6 +257,9 @@ class ChannelRegistry:
                 continue
 
             cls = _CLASS_MAP[spec["class"]]
+            if cls is None:
+                sys.stderr.write(f"  [WARN] 通道 {name} 跳过 (依赖不可用)\n")
+                continue
 
             # 解析位置参数
             pos_args = [_ARG_MAP[a] for a in spec.get("args", [])]
