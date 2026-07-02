@@ -5,38 +5,96 @@
 
 ---
 
-## 2026-07-01: BPR 隐语义特征 (bpr_score)
+## 2026-07-02: BPR 隐语义特征 — 从召回到特征的完整探索
 
-**目的**: 将 BPR user/item 因子点积作为 LGBM 特征列。
+### 总览
 
-**实现**: `src/hm_recommender/bpr_feature.py`, `scripts/prepare_bpr.py`, `pipeline.py` 注入
+| 阶段 | 结论 |
+|------|------|
+| BPR 召回通道 | 不采用 — 单通道 R@300 最高 5.95%，融合后反而 -1.25pp |
+| BPR 作为 LGBM 特征 | **采用** — bpr_score gain 27.7% (#1), MAP@12 +6.3%, LB +11.9% |
 
-### POC (单窗口 0d, 时序 75/25)
-| | 基线 | +BPR | Δ |
+### 探索过程
+
+**Phase 1 — BPR 召回通道 (7/1 上午)**
+
+新增 `BPRRecall` 通道 (`src/hm_recommender/recall/bpr.py`)，基于 Bayesian Personalized Ranking
+矩阵分解做协同过滤召回。
+
+参数扫参 (5000 用户):
+| factors | lr | iter | 单通道 R@300 | w=5 ΔR@300 |
+|---------|-----|------|-------------|-----------|
+| 128 | 0.05 | 100 | 7.36% | +1.47pp |
+| 256 | 0.05 | 100 | 8.27% | +1.71pp |
+
+全量消融 (75K 用户): 去掉 BPR 反而 R@300 提升 1.25pp，BPR 挤占其他通道。
+降权到 weight≤2 仅 +0.04pp，不抵成本。**BPR 作为召回通道不采用。**
+
+**Phase 2 — BPR 作为特征 POC (7/1 中午)**
+
+将 BPR 训练好的 user/item 因子点积作为 LGBM 特征列 `bpr_score`。
+
+单窗口 POC (0d, 时序 75/25 切分):
+| 指标 | 基线 | +BPR | Δ |
 |------|------|------|-----|
 | valid ndcg@12 | 0.503268 | 0.543667 | +8.0% |
 | valid map@12 | 0.383878 | 0.425248 | +10.8% |
 | bpr_score gain | — | 27.70% (#1) | — |
+| best_iteration | 368 | 199 | 收敛更快 |
 
-### 10 窗口联合 (70d→7d 训练, 7d 验证)
+三项验证全部通过 → 推进多窗口联合训练。
+
+**Phase 3 — 11 窗口联合训练 (7/1 下午)**
+
+逐窗口构建 BPR 缓存 (`scripts/prepare_bpr.py`)，11 窗口联合训练
+(70d→7d 训练, 0d 验证，最小窗口自动早停)。
+
 | 指标 | 值 |
 |------|-----|
-| best_iteration | 424 |
-| valid map@12 | 0.416657 |
-| **MAP@12 (5K×5)** | **0.032285 ± 0.001213** |
+| 联合训练集 | 14,799,200 行, 正=704,725 |
+| best_iteration | 316 |
+| valid map@12 (0d) | 0.406179 |
+| MAP@12 (5K×5) | **0.032285 ± 0.001213** |
 
 vs 基线 0.03038: Δ=+0.0019 (+6.3%)
+
+**Phase 4 — Kaggle Submission (7/2)**
+
+| 版本 | LB |
+|------|-----|
+| 旧 (浅树强正则) | 0.02270 |
+| +BPR 特征 | **0.02540** |
+| Δ | **+0.00270 (+11.9%)** |
+
+本地 MAP@12 +6.3% → LB +11.9%，泛化良好。
+
+### 代价
+
+| 项目 | 增量 |
+|------|------|
+| BPR 训练 (单窗口) | ~6-7 min (128 factors, 80 iter) |
+| BPR 训练 (11 窗口 × 准备) | ~70 min (一次性，缓存后复用) |
+| BPR 磁盘占用 | ~6.8 GB (11 窗口 × ~620MB) |
+| 训练样本生成 | ~2s per 1.3M 行 (Python 循环计算点积) |
+| 全量预测 | ~2.2h (137 万用户，bpr_score 按 chunk 计算) |
+
+预测耗时主要瓶颈不在 bpr_score (per-chunk 计算仅 ~0.1s)，
+而在召回+特征构建全链路。
+
+### 实现清单
+
+| 文件 | 作用 |
+|------|------|
+| `src/hm_recommender/recall/bpr.py` | BPRRecall 通道 (保留，disabled) |
+| `src/hm_recommender/bpr_feature.py` | bpr_score 特征计算 (add_bpr_score / compute_bpr_column) |
+| `scripts/prepare_bpr.py` | 逐窗口 BPR 因子缓存 (--cutoff / --windows / --submit) |
+| `src/hm_recommender/pipeline.py` | train_joint / train / _predict_loop 注入 bpr_score |
+| `scripts/train.py` | 简化 — 移除 --val-cutoff/--best-iter，最小窗口自动验证 |
 
 ---
 ## 2026-07-01: BPR 矩阵分解召回通道 (不采用)
 
-**目的**: 新增隐语义协同过滤通道，验证互补性。
-
-**实现**: `src/hm_recommender/recall/bpr.py` — Bayesian Personalized Ranking (implicit 库)
-- 135 万用户 × 10 万商品矩阵 (3152 万交互)
-- 5 组参数扫参 + weight 调优
-
-### 参数扫参结果 (5000 用户采样)
+> 以下为 Phase 1 详细数据，保留备查。
 
 | factors | lr | iter | 单通道 R@300 | w=1 ΔR@300 | w=5 ΔR@300 |
 |---------|-----|------|-------------|-----------|-----------|
