@@ -955,6 +955,7 @@ class Pipeline:
         train_builder = TrainingSampleBuilder(None, feat_builder, valid_train)
         train_samples = train_builder.build(
             chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
+        train_samples = _add_bpr_score(train_samples, self.cache)
         print(f"  训练样本: {train_samples.height:,} 行, "
               f"正={train_samples['label'].sum()}, "
               f"用户={train_samples['customer_id'].n_unique():,}")
@@ -963,6 +964,7 @@ class Pipeline:
             val_builder = TrainingSampleBuilder(None, feat_builder, valid_val)
             val_samples = val_builder.build(
                 chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
+            val_samples = _add_bpr_score(val_samples, self.cache)
         else:
             val_samples = None
 
