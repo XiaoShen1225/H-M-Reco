@@ -5,6 +5,52 @@
 
 ---
 
+## 2026-07-03: Phase 1 用户频次分层特征 — 排序侧
+
+### 命令
+
+```bash
+python scripts/train.py --joint -s 0.05   # 5% 验证通过
+python scripts/train.py --joint            # 全量 11 窗口联合训练
+python scripts/predict.py -n 5000 -r 5     # 5K 用户 × 5 轮评估
+```
+
+### 新增特征
+
+| 特征 | 计算方式 | 所在文件 |
+|------|---------|---------|
+| `freq_tier` | hist_count ≤3→0, 4-15→1, 16+→2 | features.py |
+| `freq_tier_x_sales7d` | freq_tier × item_sales_7d | features.py |
+| `freq_tier_x_recency` | freq_tier × days_since_last_purchase_norm | features.py |
+| `freq_tier_x_bpr` | freq_tier × bpr_score | pipeline.py |
+| `log_hist_div_log_pop` | log(hist_count+1) / log(item_sales_count+1) | features.py |
+
+### 模型特征 importance (全量 81 特征)
+
+| 排名 | 特征 | gain % |
+|------|------|--------|
+| #1 | bpr_score | 25.5% |
+| #2 | **freq_tier_x_sales7d** | **13.5%** |
+| #3 | **freq_tier_x_recency** | **11.1%** |
+| #4 | **freq_tier_x_bpr** | **10.4%** |
+| #8 | **log_hist_div_log_pop** | **2.3%** |
+
+freq 相关特征合计 gain = 62.8% (含 bpr_score)。
+
+### MAP@12
+
+| 配置 | MAP@12 | 变化 |
+|------|--------|------|
+| 基线 (11 窗口 + BPR, 旧) | ~0.0324 | — |
+| + freq_tier 交互特征 | **0.037033** | **+14.3%** |
+
+### 结论
+
+用户频次分层通过 LGBM 树分裂自动学到分层策略，无需显式改召回权重。
+三个交互特征均登上 Top 5，验证了分层的有效性。
+
+---
+
 ## 2026-07-02: BPR 隐语义特征 — 从召回到特征的完整探索
 
 ### 总览

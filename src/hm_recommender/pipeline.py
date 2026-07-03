@@ -36,6 +36,22 @@ def _add_bpr_score(df, layout):
     return df
 
 
+def _add_freq_interactions(df):
+    """用户频次 × BPR 交互: freq_tier × bpr_score"""
+    cols = df.columns
+    has_freq = "freq_tier" in cols
+    exprs = []
+
+    if has_freq and "bpr_score" in cols:
+        exprs.append(
+            (pl.col("freq_tier").cast(pl.Float32) * pl.col("bpr_score"))
+            .alias("freq_tier_x_bpr"))
+
+    if exprs:
+        return df.with_columns(exprs)
+    return df
+
+
 def _temporal_holdout_split(samples: pl.DataFrame, valid_txn: pl.DataFrame, holdout_frac: float = 0.5, min_valid: int = 100) -> tuple[pl.DataFrame, pl.DataFrame]:
     """时间维度训练/验证切分：验证期后 20% 天数仅在后期的用户作为验证集
 
@@ -311,6 +327,7 @@ def _predict_loop(fusion, feat_builder, ranker, all_users: list, top_k: int = 12
         if bpr_cache_dir is not None:
             from .bpr_feature import compute_bpr_column
             feats = feats.with_columns(compute_bpr_column(pairs, bpr_cache_dir))
+        feats = _add_freq_interactions(feats)
         logger.info(f"    构建特征 ({len(pairs):,} pairs, {chunk_end-pos} users)..."
                     f" {time.time()-t_feat:.1f}s")
 
@@ -956,6 +973,7 @@ class Pipeline:
         train_samples = train_builder.build(
             chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
         train_samples = _add_bpr_score(train_samples, self.cache)
+        train_samples = _add_freq_interactions(train_samples)
         print(f"  训练样本: {train_samples.height:,} 行, "
               f"正={train_samples['label'].sum()}, "
               f"用户={train_samples['customer_id'].n_unique():,}")
@@ -965,6 +983,7 @@ class Pipeline:
             val_samples = val_builder.build(
                 chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
             val_samples = _add_bpr_score(val_samples, self.cache)
+            val_samples = _add_freq_interactions(val_samples)
         else:
             val_samples = None
 
@@ -1024,6 +1043,7 @@ class Pipeline:
                 samples = tb.build(
                     chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
                 samples = _add_bpr_score(samples, layout)
+                samples = _add_freq_interactions(samples)
                 samples = samples.with_columns(
                     pl.concat_str([
                         pl.col("customer_id").cast(pl.Utf8),
@@ -1042,6 +1062,7 @@ class Pipeline:
                 val_samples = vb.build(
                     chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
                 val_samples = _add_bpr_score(val_samples, layout)
+                val_samples = _add_freq_interactions(val_samples)
                 val_samples = val_samples.with_columns(
                     pl.concat_str([
                         pl.col("customer_id").cast(pl.Utf8),

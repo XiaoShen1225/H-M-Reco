@@ -185,86 +185,46 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         self._ref_date = max_date
         logger.info(f"  FeatureBuilder: 开始预计算 (history={len(h):,} 行)...")
 
-        # ── 商品热度特征 ──
+        # ── 商品特征：单次 history 扫描（Rxxx 合并 10 次扫描为 1 次）──
         t0 = _time.time()
+        cutoffs = {d: max_date - timedelta(days=d) for d in [7, 14, 30, 60, 90]}
+        _max_date = max_date  # 捕获到局部变量
         item_stats = (
             h.lazy().group_by("article_id")
-            .agg(pl.len().alias("item_sales_count"))
-            .collect(streaming=True)
-        )
-
-        for d in [7, 14, 30, 60, 90]:
-            cutoff = max_date - timedelta(days=d)
-            window = (
-                h.lazy()
-                .filter(pl.col("t_dat") >= cutoff)
-                .group_by("article_id")
-                .agg(pl.len().alias(f"item_sales_{d}d"))
-                .collect(streaming=True)
-            )
-            item_stats = item_stats.join(window, on="article_id", how="left")
-
-        uc = (
-            h.lazy().group_by("article_id")
-            .agg(pl.col("customer_id").n_unique().alias("item_unique_customers"))
-            .collect(streaming=True)
-        )
-        item_stats = item_stats.join(uc, on="article_id", how="left")
-
-        span = (
-            h.lazy().group_by("article_id")
-            .agg(
+            .agg([
+                pl.len().alias("item_sales_count"),
+                pl.col("customer_id").n_unique().alias("item_unique_customers"),
                 (pl.col("t_dat").max() - pl.col("t_dat").min())
-                .dt.total_days().cast(pl.Int32).alias("item_active_span")
-            )
+                  .dt.total_days().cast(pl.Int32).alias("item_active_span"),
+                ((_max_date - pl.col("t_dat").max()).dt.total_days())
+                  .cast(pl.Int32).alias("item_days_since_last"),
+                ((_max_date - pl.col("t_dat").min()).dt.total_days())
+                  .cast(pl.Int32).alias("item_days_since_first_sale"),
+            ] + [
+                (pl.col("t_dat") >= cutoffs[d]).cast(pl.Int32).sum().alias(f"item_sales_{d}d")
+                for d in [7, 14, 30, 60, 90]
+            ])
             .collect(streaming=True)
         )
-        item_stats = item_stats.join(span, on="article_id", how="left")
 
-        days_since = (
-            h.lazy().group_by("article_id")
-            .agg(
-                ((max_date - pl.col("t_dat").max()).dt.total_days())
-                .cast(pl.Int32).alias("item_days_since_last")
-            )
-            .collect(streaming=True)
+        # 新品标记
+        item_stats = item_stats.with_columns(
+            pl.col("item_days_since_first_sale").fill_null(999).cast(pl.Int32),
+            (pl.col("item_days_since_first_sale") <= 90).cast(pl.Int8).alias("item_is_new_arrival"),
         )
-        item_stats = item_stats.join(days_since, on="article_id", how="left")
-
-        item_stats = item_stats.fill_null(0)
 
         for d in [7, 14, 30]:
-            col = f"item_sales_{d}d"
-            if col in item_stats.columns:
-                item_stats = item_stats.with_columns(
-                    pl.col(col).rank(descending=True).alias(f"item_rank_{d}d")
-                )
+            item_stats = item_stats.with_columns(
+                pl.col(f"item_sales_{d}d").rank(descending=True).alias(f"item_rank_{d}d")
+            )
 
-        # 压缩数值 dtype: Int64→Int32（~100K 行，每列省 4 字节），常驻内存节省 ~30 MB
+        # 压缩 dtype: Int64→Int32
         item_stats = item_stats.with_columns(
             pl.col(c).cast(pl.Int32) for c in item_stats.columns
             if c != "article_id" and item_stats[c].dtype == pl.Int64
         )
         self._item_stats = item_stats
         logger.info(f"    item_stats: {len(item_stats):,} 行 ({_time.time()-t0:.1f}s)")
-
-        # ── 新品特征 ──
-        t_new = _time.time()
-        item_days_since_first = (
-            h.lazy().group_by("article_id")
-            .agg(
-                ((max_date - pl.col("t_dat").min()).dt.total_days())
-                .cast(pl.Int32).alias("item_days_since_first_sale")
-            )
-            .collect(streaming=True)
-        )
-        self._item_stats = self._item_stats.join(item_days_since_first, on="article_id", how="left")
-        self._item_stats = self._item_stats.with_columns(
-            pl.col("item_days_since_first_sale").fill_null(999).cast(pl.Int32),
-        )
-        self._item_stats = self._item_stats.with_columns(
-            (pl.col("item_days_since_first_sale") <= 90).cast(pl.Int8).alias("item_is_new_arrival"),
-        )
 
         # ── 时间稳定化特征 (R208: 降低跨窗口分布偏移) ──
         # Log 变换压缩长尾，趋势比值替代绝对计数，归一化新近度
@@ -354,7 +314,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 pl.col("price_zscore_in_type").fill_null(0.0),
                 pl.col("price_percentile_in_type").fill_null(0.5),
             ])
-        logger.info(f"    新品+价格类目特征 ({_time.time()-t_new:.1f}s)")
+        logger.info(f"    新品+价格类目特征 ({_time.time()-t0:.1f}s)")
 
         # ── 全局统计 ──
         self._global_stats = {
@@ -417,46 +377,30 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             self._current_season = None
             self._season_features["enabled"] = False
 
-        # ── 用户活跃特征 ──
+        # ── 用户活跃特征：单次 history 扫描（Rxxx 合并 9 次扫描为 1 次）──
         t1 = _time.time()
+        cutoffs = {d: max_date - timedelta(days=d) for d in [7, 14, 30, 60, 90]}
+        _max_date = max_date
         user_stats = (
             h.lazy().group_by("customer_id")
-            .agg(pl.len().alias("user_item_count"))
-            .collect(streaming=True)
-        )
-
-        u_span = (
-            h.lazy().group_by("customer_id")
-            .agg(
+            .agg([
+                pl.len().alias("user_item_count"),
                 (pl.col("t_dat").max() - pl.col("t_dat").min())
-                .dt.total_days().cast(pl.Int32).alias("user_days_active")
-            )
+                  .dt.total_days().cast(pl.Int32).alias("user_days_active"),
+                ((_max_date - pl.col("t_dat").max()).dt.total_days())
+                  .cast(pl.Int32).alias("user_days_since_last"),
+                ((_max_date - pl.col("t_dat").min()).dt.total_days())
+                  .cast(pl.Int32).alias("user_days_since_first"),
+            ] + [
+                (pl.col("t_dat") >= cutoffs[d]).cast(pl.Int32).sum().alias(f"user_sales_{d}d")
+                for d in [7, 14, 30, 60, 90]
+            ] + ([
+                pl.col("price").mean().cast(pl.Float32).alias("_user_avg_price"),
+                pl.col("price").std().fill_null(0.0).cast(pl.Float32).alias("_user_price_std"),
+            ] if "price" in h.columns else []))
             .collect(streaming=True)
         )
-        user_stats = user_stats.join(u_span, on="customer_id", how="left")
 
-        u_days_since = (
-            h.lazy().group_by("customer_id")
-            .agg(
-                ((max_date - pl.col("t_dat").max()).dt.total_days())
-                .cast(pl.Int32).alias("user_days_since_last")
-            )
-            .collect(streaming=True)
-        )
-        user_stats = user_stats.join(u_days_since, on="customer_id", how="left")
-
-        for d in [7, 14, 30, 60, 90]:
-            cutoff = max_date - timedelta(days=d)
-            window = (
-                h.lazy()
-                .filter(pl.col("t_dat") >= cutoff)
-                .group_by("customer_id")
-                .agg(pl.len().alias(f"user_sales_{d}d"))
-                .collect(streaming=True)
-            )
-            user_stats = user_stats.join(window, on="customer_id", how="left")
-
-        user_stats = user_stats.fill_null(0)
         user_stats = user_stats.with_columns(
             pl.when(pl.col("user_item_count") > 1)
               .then(pl.col("user_days_active") / (pl.col("user_item_count") - 1))
@@ -465,7 +409,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         )
 
         self._user_stats = user_stats
-        # 压缩 dtype: Int64→Int32, Float64→Float32（节省 ~50 MB）
         self._user_stats = self._user_stats.with_columns(
             pl.col(c).cast(pl.Int32) for c in self._user_stats.columns
             if c != "customer_id" and self._user_stats[c].dtype == pl.Int64
@@ -476,19 +419,9 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         )
         logger.info(f"    user_stats: {len(user_stats):,} 行 ({_time.time()-t1:.1f}s)")
 
-        # ── 用户侧新特征 ──
+        # ── 用户侧新特征（独立扫描）──
         t_new = _time.time()
-        u_days_first = (
-            h.lazy().group_by("customer_id")
-            .agg(
-                ((max_date - pl.col("t_dat").min()).dt.total_days())
-                .cast(pl.Int32).alias("user_days_since_first")
-            )
-            .collect(streaming=True)
-        )
-        self._user_stats = self._user_stats.join(u_days_first, on="customer_id", how="left")
-
-        # basket size: avg items per transaction day
+        # basket size: avg items per transaction day (两级聚合，无法合并到主扫描)
         u_basket = (
             h.lazy().group_by(["customer_id", "t_dat"])
             .len()
@@ -498,23 +431,17 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         )
         self._user_stats = self._user_stats.join(u_basket, on="customer_id", how="left")
 
-        # purchase frequency trend: recent 30d vs previous 30d
+        # purchase frequency trend: recent 30d vs previous 30d（单次扫描）──
         cutoff_30 = max_date - timedelta(days=30)
         cutoff_60 = max_date - timedelta(days=60)
-        recent_30 = (
-            h.lazy().filter(pl.col("t_dat") >= cutoff_30)
-            .group_by("customer_id")
-            .agg(pl.len().alias("_recent_30d"))
-            .collect(streaming=True)
-        )
-        older_30 = (
-            h.lazy().filter((pl.col("t_dat") >= cutoff_60) & (pl.col("t_dat") < cutoff_30))
-            .group_by("customer_id")
-            .agg(pl.len().alias("_older_30_60d"))
-            .collect(streaming=True)
-        )
         freq_trend = (
-            recent_30.join(older_30, on="customer_id", how="outer").fill_null(0)
+            h.lazy().group_by("customer_id")
+            .agg([
+                (pl.col("t_dat") >= cutoff_30).cast(pl.Int32).sum().alias("_recent_30d"),
+                ((pl.col("t_dat") >= cutoff_60) & (pl.col("t_dat") < cutoff_30))
+                  .cast(pl.Int32).sum().alias("_older_30_60d"),
+            ])
+            .collect(streaming=True)
             .with_columns(
                 (pl.col("_recent_30d").cast(pl.Float32)
                  / pl.col("_older_30_60d").cast(pl.Float32).replace({0.0: 1.0}))
@@ -812,36 +739,32 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             art_meta = self.articles.select(
                 ["article_id"] + [pl.col(c).cast(pl.Utf8) for c in self._meta_cols]
             )
-            flat_parts = []
-            for cat in self._meta_cols:
-                dist = (
-                    h.lazy().select(["customer_id", "article_id"])
-                    .join(art_meta.lazy().select(["article_id", cat]), on="article_id")
-                    .group_by(["customer_id", cat])
-                    .len()
-                    .collect(streaming=True)
-                )
-                totals = dist.group_by("customer_id").agg(pl.col("len").sum().alias("_tot"))
-                dist = dist.join(totals, on="customer_id")
-                dist = dist.with_columns([
-                    pl.lit(cat).alias("cat"),
-                    pl.col(cat).alias("val"),
-                    (pl.col("len").cast(pl.Float32)
-                     / pl.col("_tot").cast(pl.Float32).replace({0.0: 1.0}))
-                    .cast(pl.Float32).alias("prop"),
-                ]).select(["customer_id", "cat", "val", "prop"])
-                flat_parts.append(dist)
-            self._user_meta_flat_df = pl.concat(flat_parts).with_columns(
-                pl.col("customer_id").cast(pl.Int32)
+            # 单次 unpivot 替代 5 次循环扫描
+            meta_cols = self._meta_cols
+            dist_all = (
+                h.lazy().select(["customer_id", "article_id"])
+                .join(art_meta.lazy(), on="article_id")
+                .unpivot(index=["customer_id", "article_id"], on=meta_cols,
+                         variable_name="cat", value_name="val")
+                .group_by(["customer_id", "cat", "val"])
+                .len()
+                .collect(streaming=True)
             )
-            # 立即写入磁盘并释放内存，避免 save_precomputed 阶段 OOM
+            totals = dist_all.group_by("customer_id").agg(pl.col("len").sum().alias("_tot"))
+            dist_all = dist_all.join(totals, on="customer_id")
+            self._user_meta_flat_df = dist_all.with_columns([
+                (pl.col("len").cast(pl.Float32)
+                 / pl.col("_tot").cast(pl.Float32).replace({0.0: 1.0}))
+                .cast(pl.Float32).alias("prop"),
+            ]).select(["customer_id", "cat", "val", "prop"])
+            del dist_all, totals
             if self._store_dir:
                 self._ensure_store_dir()
                 self._write_sorted_parquet(
                     self._user_meta_flat_df, "user_meta_flat", "customer_id")
                 self._user_meta_flat_df = None
             self._art_meta_df = art_meta.select(
-                ["article_id"] + [pl.col(c).alias(f"_art_{c}") for c in self._meta_cols]
+                ["article_id"] + [pl.col(c).alias(f"_art_{c}") for c in meta_cols]
             ).with_columns(pl.col("article_id").cast(pl.Int32))
         else:
             self._user_meta_flat_df = None
@@ -863,7 +786,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         ])
         self._user_item_last_date = None  # 不再使用，保持兼容
 
-        # ── 预计算价格 DataFrame（跳过 dict 中间态，直接构建 join-ready DF）──
+        # ── 预计算价格 DataFrame（从 articles + user_stats 提取，无需额外扫描）──
         if "price" in h.columns:
             if "price" in self.articles.columns:
                 self._article_price_df = self.articles.select([
@@ -878,15 +801,19 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     pl.col("article_id").cast(pl.Int32),
                     pl.col("_item_price").cast(pl.Float32),
                 ])
-            user_price_agg = h.lazy().group_by("customer_id").agg([
-                pl.col("price").mean().alias("_user_avg_price"),
-                pl.col("price").std().alias("_user_price_std"),
-            ]).collect(streaming=True)
-            self._user_price_df = user_price_agg.select([
-                pl.col("customer_id").cast(pl.Int32),
-                pl.col("_user_avg_price").cast(pl.Float32),
-                pl.col("_user_price_std").fill_null(0.0).cast(pl.Float32),
-            ])
+            # user_price 已在 user_stats 扫描中预计算，直接提取
+            if "_user_avg_price" in self._user_stats.columns:
+                self._user_price_df = self._user_stats.select([
+                    pl.col("customer_id").cast(pl.Int32),
+                    pl.col("_user_avg_price").cast(pl.Float32),
+                    pl.col("_user_price_std").fill_null(0.0).cast(pl.Float32),
+                ])
+            else:
+                self._user_price_df = None
+            # 清理 user_stats 中的内部价格列，避免泄漏到 feature_names
+            for _col in ["_user_avg_price", "_user_price_std"]:
+                if _col in self._user_stats.columns:
+                    self._user_stats = self._user_stats.drop(_col)
             self._article_price_map = {}  # 保持向后兼容
             self._user_avg_price_map = {}
         else:
@@ -991,6 +918,28 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                     .with_columns(pl.col("customer_id").cast(pl.Int32))
                 )
 
+                # 立即展平 user_cat → (customer_id, cat_col, cat_value, cnt)，供后续 hash join
+                flat_parts = []
+                for c in self._cat_cols:
+                    cnt_col = f"_user_catcnt_{c}"
+                    if cnt_col in self._user_cat_df.columns:
+                        flat = (self._user_cat_df
+                            .select(["customer_id", cnt_col])
+                            .explode(cnt_col)
+                            .with_columns([
+                                pl.col(cnt_col).struct.field(c).cast(pl.Utf8).alias("cv"),
+                                pl.col(cnt_col).struct.field("count").cast(pl.Int32).alias("cnt"),
+                            ])
+                            .drop(cnt_col)
+                            .with_columns(pl.lit(c).alias("cat_col"))
+                            .select(["customer_id", "cat_col", pl.col("cv").alias("cat_value"), "cnt"])
+                        )
+                        flat_parts.append(flat)
+                if flat_parts:
+                    self._user_cat_flat_df = pl.concat(flat_parts)
+                    logger.info(f"    user_cat_flat: {len(self._user_cat_flat_df):,} 行 ({len(flat_parts)} 品类)")
+                del flat_parts
+
                 # 将 _cat_cols 中缺失的列补充到 _article_attr_map
                 for c in self._cat_cols:
                     if c not in self._article_attr_map and c in self.articles.columns:
@@ -998,45 +947,34 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                             zip(self.articles["article_id"], self.articles[c].cast(pl.Utf8))
                         )
 
-                # user_category_entropy: 品类购买多样性
+                # 从 user_cat_flat 计算 entropy（product_type_name 的购买多样性），免历史扫描
                 t_ent = _time.time()
-                if "product_type_name" in self._cat_cols:
-                    art_type = self.articles.select([
-                        pl.col("article_id").cast(pl.Int32),
-                        pl.col("product_type_name").cast(pl.Utf8),
-                    ])
-                    cat_counts_df = (
-                        h.lazy().select(["customer_id", "article_id"])
-                        .join(art_type.lazy(), on="article_id", how="inner")
-                        .group_by(["customer_id", "product_type_name"])
-                        .len()
-                        .collect(streaming=True)
-                    )
-                    user_total = (
-                        cat_counts_df.lazy()
-                        .group_by("customer_id")
-                        .agg(pl.col("len").sum().alias("_total"))
-                    )
-                    cat_entropy = (
-                        cat_counts_df.lazy()
-                        .join(user_total, on="customer_id")
-                        .with_columns((pl.col("len").cast(pl.Float32)
-                                       / pl.col("_total").cast(pl.Float32)).alias("_p"))
-                        .with_columns((-pl.col("_p") * pl.col("_p").log()).alias("_ent_term"))
-                        .group_by("customer_id")
-                        .agg(pl.col("_ent_term").sum().alias("user_category_entropy"))
-                        .collect(streaming=True)
-                    )
-                    self._user_stats = self._user_stats.join(
-                        cat_entropy.select([
-                            pl.col("customer_id").cast(pl.Int32),
-                            pl.col("user_category_entropy").cast(pl.Float32),
-                        ]),
-                        on="customer_id", how="left",
-                    )
-                    self._user_stats = self._user_stats.with_columns(
-                        pl.col("user_category_entropy").fill_null(0.0).cast(pl.Float32),
-                    )
+                if self._user_cat_flat_df is not None and "product_type_name" in self._cat_cols:
+                    pt_flat = self._user_cat_flat_df.filter(pl.col("cat_col") == "product_type_name")
+                    if pt_flat.height > 0:
+                        totals = pt_flat.group_by("customer_id").agg(
+                            pl.col("cnt").sum().alias("_total"))
+                        entropy_df = (
+                            pt_flat.join(totals, on="customer_id")
+                            .with_columns(
+                                (pl.col("cnt").cast(pl.Float32)
+                                 / pl.col("_total").cast(pl.Float32).replace({0.0: 1.0}))
+                                .alias("_p"))
+                            .with_columns(
+                                (-pl.col("_p") * pl.col("_p").log()).alias("_ent_term"))
+                            .group_by("customer_id")
+                            .agg(pl.col("_ent_term").sum().alias("user_category_entropy"))
+                            .select([
+                                pl.col("customer_id").cast(pl.Int32),
+                                pl.col("user_category_entropy").cast(pl.Float32),
+                            ])
+                        )
+                        self._user_stats = self._user_stats.join(
+                            entropy_df, on="customer_id", how="left")
+                        self._user_stats = self._user_stats.with_columns(
+                            pl.col("user_category_entropy").fill_null(0.0).cast(pl.Float32),
+                        )
+                        del entropy_df
                 logger.info(f"    user_category_entropy ({_time.time()-t_ent:.1f}s)")
 
         # ── 预建 join-ready DataFrames（替代 map_elements）──
@@ -1318,6 +1256,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             "price_tier_match",
             "item_lifetime_ratio",
             "user_item_share",
+            "freq_tier",
+            "freq_tier_x_sales7d",
+            "freq_tier_x_recency",
+            "log_hist_div_log_pop",
         ])
         names += sorted(["item_sales_temporal_decay", "price_log_deviation"])
         names += sorted([
@@ -1396,6 +1338,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             ("user_season", self._user_season_df, "customer_id"),
             ("user_season_div", self._user_season_div_df, "customer_id"),
             ("user_cat", self._user_cat_df, "customer_id"),
+            ("user_cat_flat", self._user_cat_flat_df, "customer_id"),
             ("user_index_dist", self._user_index_dist_df, "customer_id"),
             ("user_meta_flat", self._user_meta_flat_df, "customer_id"),
         ]
@@ -1943,7 +1886,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if "user_sales_7d" in pairs.columns and "item_sales_7d" in pairs.columns:
             cross_exprs.append(
                 pl.when(pl.col("item_unique_customers") > 0)
-                  .then(pl.col("user_sales_7d") / (pl.col("item_sales_7d") + 1))
+                  .then(pl.col("user_sales_7d").cast(pl.Float32) / (pl.col("item_sales_7d").cast(pl.Float32) + 1))
                   .otherwise(0.0)
                   .alias("user_item_affinity"))
         else:
@@ -1957,7 +1900,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if "item_sales_7d" in pairs.columns and "item_sales_30d" in pairs.columns:
             cross_exprs.append(
                 pl.when(pl.col("item_sales_30d") > 0)
-                  .then(pl.col("item_sales_7d") / (pl.col("item_sales_30d") + 1))
+                  .then(pl.col("item_sales_7d").cast(pl.Float32) / (pl.col("item_sales_30d").cast(pl.Float32) + 1))
                   .otherwise(0.0)
                   .alias("item_sales_trend"))
 
@@ -1965,7 +1908,7 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         if "user_sales_7d" in pairs.columns and "user_sales_30d" in pairs.columns:
             cross_exprs.append(
                 pl.when(pl.col("user_sales_30d") > 0)
-                  .then(pl.col("user_sales_7d") / (pl.col("user_sales_30d") + 1))
+                  .then(pl.col("user_sales_7d").cast(pl.Float32) / (pl.col("user_sales_30d").cast(pl.Float32) + 1))
                   .otherwise(0.0)
                   .alias("user_momentum"))
 
@@ -1989,6 +1932,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
               .then(pl.col("user_item_count") / (pl.col("item_unique_customers") + 1))
               .otherwise(0.0)
               .alias("user_item_share"),
+            # ── 用户频次分层 ──
+            pl.when(pl.col("user_item_count").fill_null(0) <= 3).then(pl.lit(0))
+              .when(pl.col("user_item_count").fill_null(0) <= 15).then(pl.lit(1))
+              .otherwise(pl.lit(2)).cast(pl.Int8).alias("freq_tier"),
         ]
 
         # ── 时序衰减热度 ──
@@ -2044,6 +1991,20 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             cross_exprs.append(pl.lit(0.0).cast(pl.Float32).alias("age_deviation_from_median"))
 
         pairs_lazy = pairs_lazy.with_columns(cross_exprs)
+
+        # ── 频次交互特征 (freq_tier 已在 cross_exprs 中创建) ──
+        tier_exprs = []
+        if "item_sales_7d" in pairs.columns:
+            tier_exprs.append(
+                (pl.col("item_sales_7d").fill_null(0) * pl.col("freq_tier").cast(pl.Float32))
+                .alias("freq_tier_x_sales7d"))
+        if "item_sales_count" in pairs.columns:
+            tier_exprs.append(
+                ((pl.col("user_item_count").fill_null(1) + 1).log()
+                 / (pl.col("item_sales_count").fill_null(1) + 1).log())
+                .alias("log_hist_div_log_pop"))
+        if tier_exprs:
+            pairs_lazy = pairs_lazy.with_columns(tier_exprs)
 
         # ── 品类偏好匹配 (gender_propensity): user历史index_group分布 × article当前组 ──
         _has_gender = False
@@ -2153,73 +2114,75 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                 pl.col("user_season_diversity").fill_null(1).alias("user_season_diversity"),
             ]).drop(["item_top_season", "user_fav_season"])
 
-        # ── 物化: 单次 collect 替代 ~15 次中间操作（禁止 streaming: Polars 1.41 哈希 join 非确定性）──
-        pairs = pairs_lazy.collect()
-
-        # ── 用户-品类交互特征 (hash join 加速: 展平表替代 list.contains + explode) ──
+        # ── 用户-品类交互特征 (融入 lazy 管线，消除第二次 collect) ──
         _has_cat_flat = (self._user_cat_flat_df is not None or
                          self._user_cat_flat_dir is not None or
                          getattr(self, '_user_cat_flat_all', None) is not None)
         if _has_cat_flat and self._cat_cols:
-            # 快速路径: 用展平的 (customer_id, cat_col, cat_value, cnt) 做 hash join
-            if self._article_attr_df is not None:
-                art_cat_subset = self._article_attr_df.select(
-                    ["article_id"] + [c for c in self._cat_cols if c in self._article_attr_df.columns]
-                )
-                pairs = pairs.join(art_cat_subset, on="article_id", how="left")
+            # 当 _has_article_feat=False 时，需在 lazy 中额外 join article attr 的品类列
+            if not _has_article_feat and self._article_attr_df is not None:
+                _art_cat_cols = [c for c in self._cat_cols if c in self._article_attr_df.columns]
+                if _art_cat_cols:
+                    pairs_lazy = pairs_lazy.join(
+                        self._article_attr_df.lazy().select(["article_id"] + _art_cat_cols),
+                        on="article_id", how="left")
 
-            # 一次性加载所有品类数据，优先用预加载的内存 DF (零 I/O)
+            # Hash filter: 从全量品类数据中预筛选 batch 用户（一次 I/O）
             _cat_flat_all = getattr(self, '_user_cat_flat_all', None)
             if _cat_flat_all is not None:
-                all_cat = _cat_flat_all.filter(
-                    pl.col("customer_id").is_in(batch_user_ids))
+                _all_cat = _cat_flat_all.filter(pl.col("customer_id").is_in(batch_user_ids))
             elif self._user_cat_flat_dir is not None:
-                cat_parts = [
-                    pl.scan_parquet(os.path.join(self._user_cat_flat_dir, f"{cat}.parquet"))
+                import os as _os
+                _parts = [
+                    pl.scan_parquet(_os.path.join(self._user_cat_flat_dir, f"{c}.parquet"))
                     .filter(pl.col("customer_id").is_in(batch_user_ids))
-                    for cat in self._cat_cols
+                    for c in self._cat_cols
                 ]
-                all_cat = pl.concat(cat_parts).collect()
+                _all_cat = pl.concat(_parts).collect() if _parts else None
             else:
-                all_cat = self._user_cat_flat_df.collect()
+                _all_cat = self._user_cat_flat_df.filter(
+                    pl.col("customer_id").is_in(batch_user_ids)).collect()
 
-            # 单次 lazy 链: 8 品类 join+with_columns+drop 全入 lazy plan，只 collect 一次
-            pairs_lazy = pairs.lazy()
-            for cat in self._cat_cols:
-                if cat not in pairs.columns:
-                    pairs_lazy = pairs_lazy.with_columns([
+            # 8 品类 join+特征融入主 lazy 管线
+            if _all_cat is not None and len(_all_cat) > 0:
+                for cat in self._cat_cols:
+                    _cv = f"__cv_{cat}"
+                    _cat_sub = _all_cat.filter(pl.col("cat_col") == cat).select([
+                        pl.col("customer_id"),
+                        pl.col("cat_value").cast(pl.Utf8).alias(_cv),
+                        pl.col("cnt"),
+                    ])
+                    pairs_lazy = (
+                        pairs_lazy
+                        .with_columns(pl.col(cat).cast(pl.Utf8).alias(_cv))
+                        .join(_cat_sub.lazy(), on=["customer_id", _cv], how="left")
+                        .with_columns([
+                            pl.col("cnt").is_not_null().cast(pl.Int32).alias(f"user_bought_{cat}"),
+                            pl.col("cnt").fill_null(0).cast(pl.Int32).alias(f"user_{cat}_count"),
+                            (pl.col("cnt").fill_null(0).cast(pl.Float32)
+                             / pl.col("user_item_count").fill_null(1).cast(pl.Float32)).alias(f"user_{cat}_share"),
+                        ])
+                        .drop([_cv, "cnt"])
+                    )
+            else:
+                _z = []
+                for cat in self._cat_cols:
+                    _z += [
                         pl.lit(0).cast(pl.Int32).alias(f"user_bought_{cat}"),
                         pl.lit(0).cast(pl.Int32).alias(f"user_{cat}_count"),
                         pl.lit(0.0).cast(pl.Float32).alias(f"user_{cat}_share"),
-                    ])
-                    continue
+                    ]
+                pairs_lazy = pairs_lazy.with_columns(_z)
 
-                cat_subset = all_cat.filter(pl.col("cat_col") == cat).select([
-                    "customer_id",
-                    pl.col("cat_value").alias("__cv"),
-                    "cnt",
-                ])
-                pairs_lazy = (
-                    pairs_lazy
-                    .with_columns(pl.col(cat).cast(pl.Utf8).alias("__cv"))
-                    .join(cat_subset.lazy(), on=["customer_id", "__cv"], how="left")
-                    .with_columns([
-                        pl.col("cnt").is_not_null().cast(pl.Int32).alias(f"user_bought_{cat}"),
-                        pl.col("cnt").fill_null(0).cast(pl.Int32).alias(f"user_{cat}_count"),
-                        (pl.col("cnt").fill_null(0).cast(pl.Float32)
-                         / pl.col("user_item_count").fill_null(1)).alias(f"user_{cat}_share"),
-                    ])
-                    .drop(["__cv", "cnt"])
-                )
+        # ── 物化: 单次 collect (cross+season+cat 全部特征) ──
+        pairs = pairs_lazy.collect()
 
-            # 单次物化：所有 8 品类 join+特征一次性完成（消除逐品类 intermediate DF 拷贝）
-            pairs = pairs_lazy.collect()
-
-            # 清理文章品类列（特征已提取完毕）
-            drop_cols = [c for c in self._cat_cols if c in pairs.columns]
-            if drop_cols:
-                pairs = pairs.drop(drop_cols)
-        else:
+        # 清理品类列（特征已提取完毕）
+        if _has_cat_flat and self._cat_cols:
+            _drop = [c for c in self._cat_cols if c in pairs.columns]
+            if _drop:
+                pairs = pairs.drop(_drop)
+        if not _has_cat_flat:
             # 慢速回退: list.contains + explode (兼容无 user_cat_flat 的旧 FeatureStore)
             user_cat_batch = self._get_user_table("user_cat", batch_user_ids)
             if user_cat_batch is not None and self._cat_cols:
@@ -2389,6 +2352,12 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
             ])
         del user_item_dates_batch
 
+        # ── freq_tier × recency 交互 (必须在 feature_names_ 过滤前计算) ──
+        if "freq_tier" in pairs.columns:
+            pairs = pairs.with_columns(
+                (pl.col("freq_tier").cast(pl.Float32) * pl.col("days_since_last_purchase_norm"))
+                .alias("freq_tier_x_recency"))
+
         # ── 只返回特征列 ──
         feat_cols = self.feature_names_
         result = pairs.select(feat_cols)
@@ -2456,27 +2425,6 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
         _write(self._user_cat_df, "user_cat.parquet")
         _write(self._user_index_dist_df, "user_index_dist.parquet")
         _write(self._art_meta_df, "art_meta.parquet")
-
-        # 展平 user_cat → (customer_id, cat_col, cat_value, cnt) 供 hash join 加速
-        if self._user_cat_df is not None and self._cat_cols:
-            flat_parts = []
-            for cat in self._cat_cols:
-                cnt_col = f"_user_catcnt_{cat}"
-                if cnt_col in self._user_cat_df.columns:
-                    flat = (self._user_cat_df
-                        .select(["customer_id", cnt_col])
-                        .explode(cnt_col)
-                        .with_columns([
-                            pl.col(cnt_col).struct.field(cat).cast(pl.Utf8).alias("cv"),
-                            pl.col(cnt_col).struct.field("count").cast(pl.Int32).alias("cnt"),
-                        ])
-                        .drop(cnt_col)
-                        .with_columns(pl.lit(cat).alias("cat_col"))
-                        .select(["customer_id", "cat_col", pl.col("cv").alias("cat_value"), "cnt"])
-                    )
-                    flat_parts.append(flat)
-            self._user_cat_flat_df = pl.concat(flat_parts)
-            _write(self._user_cat_flat_df, "user_cat_flat.parquet")
 
         misc = {
             "type_code_map": self._type_code_map,
