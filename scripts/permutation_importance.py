@@ -81,6 +81,7 @@ def load_fusion_cache(rec_cache_dir, uids_subset):
 
 def main():
     p = argparse.ArgumentParser(description="Permutation Importance 特征审计")
+    p.add_argument("--cutoff", "-c", type=int, default=0, help="窗口天数")
     p.add_argument("--users", "-n", type=int, default=3000, help="评估用户数")
     p.add_argument("--top", type=int, default=None, help="只审计 gain top N 特征")
     p.add_argument("--repeats", type=int, default=3, help="每特征打乱次数")
@@ -88,13 +89,14 @@ def main():
 
     print("=" * 70)
     print("Permutation Importance 特征审计 (真实融合缓存)")
-    print(f"用户数: {args.users:,}, 打乱次数: {args.repeats}")
+    print(f"窗口: cutoff={args.cutoff}d, 用户数: {args.users:,}, 打乱次数: {args.repeats}")
     print("=" * 70)
 
     # ── 1. 加载数据 (DataContext 一站式) ──
     print("\n[1/5] 加载数据 ...")
     t0 = time.time()
-    ctx = DataContext()
+    layout = CacheLayout.from_window(args.cutoff)
+    ctx = DataContext(cache_layout=layout)
     feat_store_dir = ctx.cache_layout.feat_store_dir
     rec_cache_dir = ctx.cache_layout.recall_cache_dir
     gt = ctx.gt

@@ -840,6 +840,7 @@ class Pipeline:
         """Phase 1b: RRF 融合 → recall_cands.parquet + recall_meta.parquet。
 
         前置: build_recall_channels() 已写入各通道 parquet。
+        支持 per-tier 权重：从 DataContext 获取用户频次分层，按层使用不同通道权重。
         """
         import os as _os, shutil as _shutil
         ch_cache_dir, rec_cache_dir, channels_enabled, budgets, weights, _, _ = self._recall_setup()
@@ -855,62 +856,61 @@ class Pipeline:
             .select("user_id").unique().collect()["user_id"].to_list())
         print(f"  融合用户: {len(all_users):,}")
 
-        if self.cache.is_submission:
-            CHUNK = 10000
-            from .recall.fusion import MultiRecallFusion as _MRF
-            tmpdir = pathlib.Path(rec_cache_dir) / "_tmp_parts"
-            tmpdir.mkdir(exist_ok=True)
-            cand_parts, meta_parts = [], []
+        # 用户频次分层 — 使用 Optuna 搜索的分 tier 权重
+        from hm_recommender.config import TIER_WEIGHTS
+        user_tier_df = self.ctx.user_freq_tier
+        tier_weights = TIER_WEIGHTS
 
-            channel_lazy = {}
-            for ch_name in channels_enabled:
-                ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
-                channel_lazy[ch_name] = pl.scan_parquet(ch_path)
+        tmpdir = pathlib.Path(rec_cache_dir) / "_tmp_parts"
+        tmpdir.mkdir(exist_ok=True)
+        cand_parts, meta_parts = [], []
 
-            for ci in range(0, len(all_users), CHUNK):
-                chunk = all_users[ci:ci + CHUNK]
-                chunk_min, chunk_max = chunk[0], chunk[-1]
-                channel_dfs = {}
-                for ch_name, lazy_df in channel_lazy.items():
-                    df = (lazy_df
-                          .filter((pl.col("user_id") >= chunk_min) & (pl.col("user_id") <= chunk_max))
-                          .sort(["user_id", "rank"]).collect())
-                    if df.height > 0:
-                        channel_dfs[ch_name] = df
-                if not channel_dfs:
-                    continue
-                cands_chunk, meta_chunk = _MRF.fuse_dataframes_weighted_rrf(
-                    channel_dfs, weights, limit=RECALL_CANDIDATE_LIMIT)
-                if cands_chunk:
-                    cand_rows = [{"customer_id": uid, "article_ids": aids}
-                                for uid, aids in cands_chunk.items()]
-                    (tmpdir / f"cand_{ci//CHUNK:05d}.parquet").write_parquet(pl.DataFrame(cand_rows))
-                    cand_parts.append(str(tmpdir / f"cand_{ci//CHUNK:05d}.parquet"))
-                if meta_chunk:
-                    meta_rows = []
-                    for uid, meta in meta_chunk.items():
-                        for aid, info in meta.items():
-                            meta_rows.append({
-                                "customer_id": uid, "article_id": int(aid),
-                                "channel": info.get("channel", ""),
-                                "rank": info.get("rank", 0),
-                                "channel_rank": info.get("channel_rank", info.get("rank", 0)),
-                            })
-                    (tmpdir / f"meta_{ci//CHUNK:05d}.parquet").write_parquet(pl.DataFrame(meta_rows))
-                    meta_parts.append(str(tmpdir / f"meta_{ci//CHUNK:05d}.parquet"))
+        channel_lazy = {}
+        for ch_name in channels_enabled:
+            ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
+            channel_lazy[ch_name] = pl.scan_parquet(ch_path)
 
-            if cand_parts:
-                pl.scan_parquet(cand_parts).sink_parquet(cands_path, compression="zstd")
-            if meta_parts:
-                pl.scan_parquet(meta_parts).sink_parquet(meta_path, compression="zstd")
-            _shutil.rmtree(str(tmpdir), ignore_errors=True)
-        else:
-            fusion = MultiRecallFusion.from_channel_caches(
-                ch_cache_dir, budgets=budgets, weights=weights, track_meta=True)
-            cands = fusion.recall_many(all_users, limit=RECALL_CANDIDATE_LIMIT)
-            rec_meta = fusion.get_all_recall_meta()
-            fusion.save_recall_cache(all_users, rec_cache_dir, cands_dict=cands, recall_meta=rec_meta)
-            del fusion, cands, rec_meta
+        CHUNK = 10000 if self.cache.is_submission else len(all_users)
+        for ci in range(0, len(all_users), CHUNK):
+            chunk = all_users[ci:ci + CHUNK]
+            chunk_min, chunk_max = chunk[0], chunk[-1]
+            channel_dfs = {}
+            for ch_name, lazy_df in channel_lazy.items():
+                df = (lazy_df
+                      .filter((pl.col("user_id") >= chunk_min) & (pl.col("user_id") <= chunk_max))
+                      .sort(["user_id", "rank"]).collect())
+                if df.height > 0:
+                    channel_dfs[ch_name] = df
+            if not channel_dfs:
+                continue
+            cands_chunk, meta_chunk = MultiRecallFusion.fuse_dataframes_weighted_rrf(
+                channel_dfs, weights, limit=RECALL_CANDIDATE_LIMIT,
+                tier_weights=tier_weights, user_tier_df=user_tier_df)
+            if cands_chunk:
+                cand_rows = [{"customer_id": uid, "article_ids": aids}
+                            for uid, aids in cands_chunk.items()]
+                cand_path = str(tmpdir / f"cand_{ci//CHUNK:05d}.parquet")
+                pl.DataFrame(cand_rows).write_parquet(cand_path)
+                cand_parts.append(cand_path)
+            if meta_chunk:
+                meta_rows = []
+                for uid, meta in meta_chunk.items():
+                    for aid, info in meta.items():
+                        meta_rows.append({
+                            "customer_id": uid, "article_id": int(aid),
+                            "channel": info.get("channel", ""),
+                            "rank": info.get("rank", 0),
+                            "channel_rank": info.get("channel_rank", info.get("rank", 0)),
+                        })
+                meta_path_tmp = str(tmpdir / f"meta_{ci//CHUNK:05d}.parquet")
+                pl.DataFrame(meta_rows).write_parquet(meta_path_tmp)
+                meta_parts.append(meta_path_tmp)
+
+        if cand_parts:
+            pl.scan_parquet(cand_parts).sink_parquet(cands_path, compression="zstd")
+        if meta_parts:
+            pl.scan_parquet(meta_parts).sink_parquet(meta_path, compression="zstd")
+        _shutil.rmtree(str(tmpdir), ignore_errors=True)
 
         print("  融合缓存完成")
         return self

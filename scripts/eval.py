@@ -90,6 +90,7 @@ def main():
     p.add_argument("--channels-only", action="store_true", help="仅逐通道")
     p.add_argument("--fusion-only", action="store_true", help="仅融合")
     p.add_argument("--ablate", action="store_true", help="消融实验")
+    p.add_argument("--cutoff", "-c", type=int, default=0, help="窗口天数")
     p.add_argument("--cross-window", action="store_true", help="跨窗口泛化")
     p.add_argument("--eval-users", "-n", type=int, default=5000)
     args = p.parse_args()
@@ -100,7 +101,8 @@ def main():
         _do_cross_window(n_eval=args.eval_users)
         return
 
-    h = EvalHarness(ctx=DataContext())
+    layout = CacheLayout.from_window(args.cutoff)
+    h = EvalHarness(ctx=DataContext(cache_layout=layout))
 
     if args.ablate:
         all_ch = h.registry.enabled_names()

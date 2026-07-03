@@ -12,7 +12,7 @@ import time
 import pathlib
 import numpy as np
 import polars as pl
-from ..config import NEG_SAMPLING_RATIO, NEG_MIN_PER_USER, MAX_NEG_PER_USER, RANDOM_SEED, TRAIN_CHUNK_USERS
+from ..config import NEG_SAMPLING_RATIO, RANDOM_SEED, TRAIN_CHUNK_USERS
 from ..evaluation.metrics import ground_truth_from_transactions
 from ..utils import get_logger
 
@@ -22,14 +22,11 @@ logger = get_logger(__name__)
 class TrainingSampleBuilder:
     """从验证集 + 候选集构造带 label 的训练样本"""
 
-    def __init__(self, cand_gen, feat_builder, valid, neg_ratio=NEG_SAMPLING_RATIO,
-                 min_neg=NEG_MIN_PER_USER, max_neg=MAX_NEG_PER_USER):
+    def __init__(self, cand_gen, feat_builder, valid, neg_ratio=NEG_SAMPLING_RATIO):
         self.cand_gen = cand_gen
         self.feat_builder = feat_builder
         self.valid = valid
         self.neg_ratio = neg_ratio
-        self.min_neg = min_neg
-        self.max_neg = max_neg
 
     def build(self, user_sample_frac=None, save_path=None, chunk_users=TRAIN_CHUNK_USERS,
               cached_cands=None, cached_meta=None, cands_lazy=None, meta_lazy=None):
@@ -68,7 +65,6 @@ class TrainingSampleBuilder:
         part_paths = []
         total_pos = 0
         total_neg = 0
-        total_safeguard = 0
 
         try:
             for chunk_start in range(0, len(all_users), chunk_users):
@@ -126,17 +122,13 @@ class TrainingSampleBuilder:
                     pos_found = [aid for aid in true_items if aid in cands_set]
                     n_pos = len(pos_found)
                     if n_pos == 0:
-                        safeguard_item = int(rng.choice(list(true_items), size=1)[0])
-                        pos_found = [safeguard_item]
-                        n_pos = 1
-                        total_safeguard += 1
+                        continue  # 召回未覆盖，跳过此用户（银牌方案）
 
                     pos_uids.extend([uid_int] * n_pos)
                     pos_aids.extend(pos_found)
 
                     neg_pool = [c for c in cands if c not in true_set]
-                    n_neg_target = max(self.min_neg, min(self.max_neg, int(n_pos * self.neg_ratio)))
-                    n_neg = min(n_neg_target, len(neg_pool))
+                    n_neg = min(int(n_pos * self.neg_ratio), len(neg_pool))
 
                     if n_neg > 0 and neg_pool:
                         sampled = rng.choice(neg_pool, size=n_neg, replace=False)
@@ -188,8 +180,7 @@ class TrainingSampleBuilder:
                           f"({total_pos} pos, {total_neg} neg)")
 
             logger.info(f"训练样本: {total_pos + total_neg:,}, 正样本: {total_pos}, "
-                  f"比例 1:{total_neg/max(1,total_pos):.1f}"
-                  f"{f', 保底用户: {total_safeguard:,}' if total_safeguard else ''}")
+                  f"比例 1:{total_neg/max(1,total_pos):.1f}")
 
             if part_paths:
                 result = pl.scan_parquet(part_paths).collect()

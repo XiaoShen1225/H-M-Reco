@@ -114,6 +114,7 @@ class DataContext:
 
         # ── 8. 缓存全体用户 ID ──
         self._all_customer_ids = None
+        self._user_freq_tier = None
 
     def _do_temporal_split(self, tx_raw):
         max_date = tx_raw["t_dat"].max()
@@ -140,3 +141,16 @@ class DataContext:
     @property
     def is_submission(self):
         return self.cache_layout.is_submission
+
+    @property
+    def user_freq_tier(self):
+        """用户频次分层: user_id (Int32) + freq_tier (low/mid/high)"""
+        if self._user_freq_tier is None:
+            counts = self.history_clean.group_by("customer_id").len()
+            self._user_freq_tier = counts.with_columns(
+                pl.when(pl.col("len") <= 3).then(pl.lit("low"))
+                  .when(pl.col("len") <= 15).then(pl.lit("mid"))
+                  .otherwise(pl.lit("high"))
+                  .alias("freq_tier")
+            ).drop("len").rename({"customer_id": "user_id"})
+        return self._user_freq_tier

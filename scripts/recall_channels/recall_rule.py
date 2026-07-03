@@ -13,13 +13,13 @@ CHANNEL = "rule"
 if __name__ == "__main__":
     args = common_args().parse_args()
 
-    if channel_cache_exists(CHANNEL, full=args.full) and not args.force:
+    if channel_cache_exists(CHANNEL, submit=args.submit, cutoff=args.cutoff) and not args.force:
         print(f"[{CHANNEL}] 缓存已存在 (--force 强制重建)")
         sys.exit(0)
 
     t0 = time.time()
-    articles, customers, history_clean, user_idx, test_users = prepare_data(args.sample, args.users, full=args.full)
+    articles, customers, history_clean, user_idx, test_users = prepare_data(args.sample, args.users, submit=args.submit, cutoff=args.cutoff)
     ch = CandidateGenerator(articles, history_clean, user_index=user_idx)
     del articles, history_clean, user_idx; gc.collect()
-    path = save_channel_cache_streaming(CHANNEL, ch, test_users, k=RECALL_CACHE_K, full=args.full, chunk_size=50000)
+    path = save_channel_cache_streaming(CHANNEL, ch, test_users, k=RECALL_CACHE_K, submit=args.submit, cutoff=args.cutoff, chunk_size=50000)
     print(f"[{CHANNEL}] 结果 → {path} ({time.time()-t0:.1f}s)")

@@ -2,9 +2,9 @@
 Optuna LightGBM 超参调优 — 目标 valid MAP@12
 
 用法:
-    python scripts/tune_lgb.py                     # 全量数据
-    python scripts/tune_lgb.py -s 0.05 -t 50       # 5% 采样, 50 trials
-    python scripts/tune_lgb.py --storage sqlite:///lgb_tune.db  # 持久化
+    python scripts/tune_lgb.py --cutoff 0               # 默认窗口
+    python scripts/tune_lgb.py --cutoff 0 -s 0.05 -t 50 # 5% 采样, 50 trials
+    python scripts/tune_lgb.py --cutoff 7 --storage sqlite:///lgb_tune.db
 """
 import sys, os, time, argparse, pathlib, json, gc
 
@@ -29,6 +29,7 @@ from hm_recommender.experiment import ChannelRegistry
 
 def parse_args():
     p = argparse.ArgumentParser(description="Optuna LightGBM 超参调优")
+    p.add_argument("--cutoff", "-c", type=int, default=0, help="窗口天数")
     p.add_argument("--sample", "-s", type=float, default=None, help="采样比例 (default: 全量)")
     p.add_argument("--trials", "-t", type=int, default=100, help="Optuna trial 数")
     p.add_argument("--storage", type=str, default=None, help="Optuna storage URL")
@@ -36,10 +37,12 @@ def parse_args():
     return p.parse_args()
 
 
-def prepare_data(sample_frac):
+def prepare_data(sample_frac, cutoff):
     """加载数据、清洗、构建特征 — 复用 DataContext 一站式数据准备"""
     ensure_output_dir()
-    ctx = DataContext(sample_frac=sample_frac)
+    from hm_recommender.cache import CacheLayout
+    layout = CacheLayout.from_window(cutoff)
+    ctx = DataContext(sample_frac=sample_frac, cache_layout=layout)
     cache = ctx.cache_layout
     feat_store_dir = cache.feat_store_dir
     ch_cache_dir = cache.channel_cache_dir
@@ -105,7 +108,7 @@ def main():
     args = parse_args()
     t_total = time.time()
 
-    train_df, valid_df = prepare_data(args.sample)
+    train_df, valid_df = prepare_data(args.sample, args.cutoff)
     feat_cols, X_train, y_train, train_groups, X_valid, y_valid, valid_groups = \
         get_train_valid_arrays(train_df, valid_df)
 

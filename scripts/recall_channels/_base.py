@@ -8,27 +8,31 @@ import polars as pl
 from hm_recommender.data.loader import load_data, build_user_id_mapping, convert_customer_ids
 from hm_recommender.data import TransactionCleaner
 from hm_recommender.recall.user_index import UserIndex
-from hm_recommender.config import get_cache_dirs, RECALL_CANDIDATE_LIMIT, RANDOM_SEED
+from hm_recommender.cache import CacheLayout
+from hm_recommender.config import RECALL_CANDIDATE_LIMIT, RANDOM_SEED
 
 
-def _cache_paths(full=False):
-    """解析缓存路径：full=True → output/cache_full/, full=False → output/cache/"""
-    d = get_cache_dirs(full=full)
-    return d["channel_cache_dir"], d["channel_state_dir"]
+def _cache_paths(submit=False, cutoff=0):
+    """解析缓存路径：submit=True → cache_full/, cutoff=N → cache_cv/cutoff_{N}d/"""
+    if submit:
+        layout = CacheLayout.submission()
+    else:
+        layout = CacheLayout.from_window(cutoff)
+    return layout.channel_cache_dir, str(pathlib.Path(layout.cache_dir) / "channels")
 
 
-def prepare_data(sample_frac=None, n_users=None, full=False):
+def prepare_data(sample_frac=None, n_users=None, submit=False, cutoff=0):
     """加载数据 → 清洗 → customer_id Utf8→Int32 → 返回全部必要对象
 
-    full=False (评估模式): history = 最后 7 天前, target users = 验证周有购买的用户
-    full=True  (生产模式): history = 全部 transactions, target users = 全部 customers
+    submit=False: history = max_date - cutoff - 7 天前, target users = 验证周买家
+    submit=True:  history = 全部 transactions, target users = 全部 customers
 
     customer_id 在加载后立即转为 Int32，映射表保存到 channel_cache_dir。
     """
     articles, customers, transactions = load_data(sample_frac=sample_frac)
 
     # ── customer_id Utf8→Int32: 一次性转换，下游全链路使用 Int32 ──
-    ch_cache_dir, _ = _cache_paths(full=full)
+    ch_cache_dir, _ = _cache_paths(submit=submit, cutoff=cutoff)
     int_to_str, str_to_int = build_user_id_mapping(customers, save_dir=ch_cache_dir)
     customers = convert_customer_ids(customers, str_to_int)
     transactions = convert_customer_ids(transactions, str_to_int)
@@ -36,12 +40,11 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
     max_date = transactions["t_dat"].max()
     from datetime import timedelta
 
-    # HM_CV_CUTOFF_DAYS 环境变量: 将 max_date 前移 N 天，用于 CV 滑动窗口
-    _cv_cutoff = os.environ.get("HM_CV_CUTOFF_DAYS")
-    if _cv_cutoff is not None:
-        max_date = max_date - timedelta(days=int(_cv_cutoff))
+    # cutoff 参数: 将 max_date 前移 N 天，用于 CV 滑动窗口
+    if cutoff > 0:
+        max_date = max_date - timedelta(days=cutoff)
 
-    if full:
+    if submit:
         # 生产模式: 全量数据构建通道, 全量用户召回
         tc = TransactionCleaner().fit(transactions)
         history_clean = tc.transform(transactions, filter_price=False)
@@ -72,9 +75,9 @@ def prepare_data(sample_frac=None, n_users=None, full=False):
     return articles, customers, history_clean, user_idx, gt_users
 
 
-def save_channel_cache(channel_name, cands_dict, full=False):
+def save_channel_cache(channel_name, cands_dict, submit=False, cutoff=0):
     """将单通道召回结果保存为 parquet (user_id, article_id, rank)"""
-    cache_dir, _ = _cache_paths(full=full)
+    cache_dir, _ = _cache_paths(submit=submit, cutoff=cutoff)
     pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
 
     rows = []
@@ -90,21 +93,21 @@ def save_channel_cache(channel_name, cands_dict, full=False):
     return path
 
 
-def channel_cache_exists(channel_name, full=False):
-    cache_dir, _ = _cache_paths(full=full)
+def channel_cache_exists(channel_name, submit=False, cutoff=0):
+    cache_dir, _ = _cache_paths(submit=submit, cutoff=cutoff)
     return os.path.exists(os.path.join(cache_dir, f"{channel_name}.parquet"))
 
 
-def channel_state_dir(channel_name, full=False):
+def channel_state_dir(channel_name, submit=False, cutoff=0):
     """通道构建状态缓存路径"""
-    _, state_dir = _cache_paths(full=full)
+    _, state_dir = _cache_paths(submit=submit, cutoff=cutoff)
     return os.path.join(state_dir, channel_name)
 
 
-def save_channel_cache_streaming(channel_name, channel, test_users, k, full=False, chunk_size=50000):
+def save_channel_cache_streaming(channel_name, channel, test_users, k, submit=False, cutoff=0, chunk_size=50000):
     """分块召回 + numpy columnar write，避免 tuple-list 内存爆炸（840MB tuples→240MB arrays）。"""
     import tempfile, shutil, gc, numpy as np
-    cache_dir, _ = _cache_paths(full=full)
+    cache_dir, _ = _cache_paths(submit=submit, cutoff=cutoff)
     pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
     parquet_path = os.path.join(cache_dir, f"{channel_name}.parquet")
 
@@ -150,9 +153,9 @@ def save_channel_cache_streaming(channel_name, channel, test_users, k, full=Fals
     return parquet_path
 
 
-def channel_state_exists(channel_name, full=False):
+def channel_state_exists(channel_name, submit=False, cutoff=0):
     """检查通道构建状态缓存是否存在"""
-    d = channel_state_dir(channel_name, full=full)
+    d = channel_state_dir(channel_name, submit=submit, cutoff=cutoff)
     return os.path.exists(os.path.join(d, "state.json")) or \
            os.path.exists(os.path.join(d, "mappings.json"))
 
@@ -162,5 +165,6 @@ def common_args():
     p.add_argument("--users", "-n", type=int, default=None, help="用户数 (default: 全量)")
     p.add_argument("--force", "-f", action="store_true", help="强制重建缓存")
     p.add_argument("--sample", "-s", type=float, default=None, help="采样比例")
-    p.add_argument("--full", action="store_true", help="生产模式: 全量 transactions + 全量 customers")
+    p.add_argument("--cutoff", "-c", type=int, default=0, help="窗口天数 (默认 0)")
+    p.add_argument("--submit", action="store_true", help="提交模式 (cache_full/)")
     return p

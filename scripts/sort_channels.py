@@ -1,7 +1,7 @@
 """对 8 个原始通道 parquet 按 ["user_id", "rank"] 原地排序，保证 predicate pushdown 效率
 
-用法: python scripts/sort_channels.py [--full]
-  --full  操作 cache_full (生产), 默认 cache (评估)
+用法: python scripts/sort_channels.py --cutoff 0      # 单个窗口
+      python scripts/sort_channels.py --submit         # 提交模式 (cache_full/)
 """
 
 import sys, os, time, pathlib, tempfile, shutil, argparse
@@ -13,14 +13,20 @@ from hm_recommender.experiment import ChannelRegistry
 import polars as pl
 
 p = argparse.ArgumentParser()
-p.add_argument("--full", action="store_true", help="操作 cache_full")
+p.add_argument("--cutoff", "-c", type=int, default=None, help="窗口天数 (默认 0)")
+p.add_argument("--submit", action="store_true", help="提交模式 (cache_full/)")
 args = p.parse_args()
 
-layout = CacheLayout.submission() if args.full else CacheLayout.from_env()
+if args.submit:
+    layout = CacheLayout.submission()
+elif args.cutoff is not None:
+    layout = CacheLayout.from_window(args.cutoff)
+else:
+    layout = CacheLayout.from_window(0)
 ch_dir = layout.channel_cache_dir
 channels = ChannelRegistry().enabled_names()
 
-print(f"模式: {'cache_full' if args.full else layout.cache_dir}, 通道: {channels}\n")
+print(f"模式: {'cache_full' if args.submit else layout.cache_dir}, 通道: {channels}\n")
 
 for ch in channels:
     fpath = pathlib.Path(ch_dir) / f"{ch}.parquet"

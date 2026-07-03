@@ -180,29 +180,44 @@ class MultiRecallFusion:
         return result, recall_meta
 
     @staticmethod
-    def fuse_dataframes_weighted_rrf(channel_dfs, weights, limit=None, k=60):
+    def fuse_dataframes_weighted_rrf(channel_dfs, weights, limit=None, k=60,
+                                      tier_weights=None, user_tier_df=None):
         """向量化加权 RRF 融合 — Polars group_by 单次聚合，替代 per-user 循环。
 
         Args:
             channel_dfs: {ch_name: df(user_id, article_id, rank)}
-            weights: {ch_name: weight}
+            weights: {ch_name: weight} — 统一权重（无分层时使用）
             limit: 最终候选数 (default RECALL_CANDIDATE_LIMIT)
             k: RRF 平滑常数
-
-        Returns:
-            (cands: dict[int, list[int]], meta: dict[int, dict[int, dict]])
+            tier_weights: {"low": {ch: w}, "mid": {ch: w}, "high": {ch: w}} | None
+            user_tier_df: pl.DataFrame(user_id, freq_tier) | None
         """
         if limit is None:
             limit = RECALL_CANDIDATE_LIMIT
+
+        use_tier = tier_weights is not None and user_tier_df is not None
 
         frames = []
         for ch_name, df in channel_dfs.items():
             if df.height == 0:
                 continue
-            w = weights.get(ch_name, 1)
+            if use_tier and "freq_tier" not in df.columns:
+                df = df.join(user_tier_df, on="user_id", how="left")
+            if use_tier and "freq_tier" in df.columns:
+                tw_low = tier_weights.get("low", {}).get(ch_name, 1)
+                tw_mid = tier_weights.get("mid", {}).get(ch_name, 1)
+                tw_high = tier_weights.get("high", {}).get(ch_name, 1)
+                w_expr = (
+                    pl.when(pl.col("freq_tier") == "low").then(pl.lit(tw_low, dtype=pl.Float32))
+                      .when(pl.col("freq_tier") == "mid").then(pl.lit(tw_mid, dtype=pl.Float32))
+                      .otherwise(pl.lit(tw_high, dtype=pl.Float32))
+                )
+            else:
+                w = weights.get(ch_name, 1)
+                w_expr = pl.lit(w, dtype=pl.Float32)
             frames.append(
                 df.with_columns([
-                    (pl.lit(w, dtype=pl.Float32) / (k + 1.0 + pl.col("rank").cast(pl.Float32))).alias("score"),
+                    (w_expr / (k + 1.0 + pl.col("rank").cast(pl.Float32))).alias("score"),
                     pl.lit(ch_name).alias("channel"),
                 ]).select(["user_id", "article_id", "score", "rank", "channel"])
             )
@@ -464,6 +479,54 @@ class MultiRecallFusion:
         """
         channel_results = self.recall_channels_separately(user_ids, parallel=parallel)
         return self.fuse_channel_results(channel_results, user_ids, limit=limit)
+
+    def recall_many_with_meta(self, user_ids: list, limit: int = RECALL_CANDIDATE_LIMIT,
+                               tier_weights: dict | None = None,
+                               user_tier_df=None):
+        """批量召回 + 元数据 — 直接读取通道 parquet 并融合，返回 (cands_df, meta_df)。
+
+        跳过 dict 中间层，使用 fuse_dataframes_weighted_rrf 直接融合。
+        支持 per-tier 权重。
+        """
+        weight_map = self._weights or {}
+        channel_dfs = {}
+        for ch_name, channel in self.channels.items():
+            if hasattr(channel, 'recall_range_df'):
+                min_uid = min(user_ids)
+                max_uid = max(user_ids)
+                df = channel.recall_range_df(min_uid, max_uid)
+                if df.height > 0:
+                    channel_dfs[ch_name] = df
+            else:
+                ch_result = channel.recall_many(user_ids, limit)
+                rows = []
+                for uid, items in ch_result.items():
+                    for rank, aid in enumerate(items):
+                        rows.append((int(uid), int(aid), rank))
+                if rows:
+                    channel_dfs[ch_name] = pl.DataFrame(
+                        rows, schema={"user_id": pl.Int32, "article_id": pl.Int32, "rank": pl.Int32},
+                        orient="row")
+
+        cands_dict, meta_dict = self.fuse_dataframes_weighted_rrf(
+            channel_dfs, weight_map, limit=limit,
+            tier_weights=tier_weights, user_tier_df=user_tier_df)
+
+        cand_rows = []
+        meta_rows = []
+        for uid, aids in cands_dict.items():
+            cand_rows.append({"user_id": uid, "article_ids": aids})
+            if uid in meta_dict:
+                for aid, info in meta_dict[uid].items():
+                    meta_rows.append({
+                        "user_id": uid, "article_id": int(aid),
+                        "channel": info.get("channel", ""),
+                        "rank": info.get("rank", 0),
+                        "channel_rank": info.get("channel_rank", info.get("rank", 0)),
+                    })
+        cands_df = pl.DataFrame(cand_rows) if cand_rows else pl.DataFrame(schema={"user_id": pl.Int32, "article_ids": pl.List(pl.Int32)})
+        meta_df = pl.DataFrame(meta_rows) if meta_rows else None
+        return cands_df, meta_df
 
     @staticmethod
     def from_channel_caches(channel_cache_dir: str, history=None, articles=None,

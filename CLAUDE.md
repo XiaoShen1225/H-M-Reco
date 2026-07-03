@@ -48,6 +48,8 @@ H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（本地最�
 | `python scripts/tune.py -t 50` | 召回通道权重调优 (R@500) |
 | `python scripts/tune.py --mode channel-weights -n 50` | 通道权重调优 (MAP@12) |
 | `python scripts/tune.py --mode lgb -s 0.1 -t 50` | LightGBM 超参调优 |
+| `python scripts/tune_channel_weights.py -n 50` | 分 tier 通道权重搜索 (R@500) |
+| `python scripts/eval_tier_recall.py` | 统一 vs 分层权重召回对比 |
 | `python scripts/sort_channels.py --full` | 8 通道 parquet 按 user_id 排序 |
 
 ## 规范路由（★）
@@ -72,7 +74,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 | 全部客户 | ~1,371,980 | customers 表所有用户 |
 | 验证期买家 | ~75,481 | 数据最后 7 天有购买的用户 |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
-| MAP@12 当前最佳 | ~0.0370 | 11 窗口联合 + BPR + freq_tier 交互特征 (本地评估) |
+| MAP@12 当前最佳 | ~0.0372 | Phase 1 freq_tier 交互 + Phase 2 分 tier 召回权重 (本地评估) |
 | LB 最佳 | 0.02540 | Kaggle Leaderboard (+BPR 特征, +11.9%) |
 | Recall@300 | ~21.7% | 6 通道 RRF 融合在全体验证期买家上的召回 |
 

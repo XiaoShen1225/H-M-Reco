@@ -28,12 +28,12 @@ class CacheLayout:
 
     @classmethod
     def from_window(cls, cutoff_days: int = 0) -> "CacheLayout":
-        """Eval/CV 模式：output/cache/ 或 output/cache_cv/cutoff_{N}d/"""
+        """所有窗口统一：output/cache_cv/cutoff_{N}d/
+
+        cutoff_days=0 就是 eval 窗口，无特殊路径。
+        """
         from .config import OUTPUT_DIR
-        if cutoff_days == 0:
-            root = str(pathlib.Path(OUTPUT_DIR) / "cache")
-        else:
-            root = str(pathlib.Path(OUTPUT_DIR) / f"cache_cv/cutoff_{cutoff_days}d")
+        root = str(pathlib.Path(OUTPUT_DIR) / f"cache_cv/cutoff_{cutoff_days}d")
         return cls._build(root, cutoff_days)
 
     @classmethod

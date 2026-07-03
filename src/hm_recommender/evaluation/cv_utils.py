@@ -25,12 +25,15 @@ class PerWindowFusion:
         return {}
 
     def fuse_channel_results(self, channel_results, user_ids):
-        """返回 Polars DataFrame (customer_id, article_id)，消灭 iter_rows 陷阱"""
-        uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
+        """返回 Polars DataFrame (customer_id, article_id)，消灭 iter_rows 陷阱
+
+        is_in 精确过滤：eval 采样用户 ID 不连续，范围过滤会吞入中间所有用户
+        （R116 范围过滤仅适用于训练路径的密集用户集）。
+        """
+        user_set = set(user_ids)
         filtered = self._cands_lazy.filter(
-            (pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max)
+            pl.col("customer_id").is_in(user_set)
         ).collect()
-        # 范围过滤已含目标用户，explode 一次性展开 list 列（Polars 原生，无 Python 转换）
         return (
             filtered
             .explode("article_ids")
@@ -40,10 +43,10 @@ class PerWindowFusion:
     def get_all_recall_meta(self, user_ids):
         if self._meta_lazy is None:
             return None
-        uid_min, uid_max = int(min(user_ids)), int(max(user_ids))
+        user_set = set(user_ids)
         return (
             self._meta_lazy
-            .filter((pl.col("customer_id") >= uid_min) & (pl.col("customer_id") <= uid_max))
+            .filter(pl.col("customer_id").is_in(user_set))
             .select(pl.col("customer_id"), pl.col("article_id"),
                     pl.col("channel").alias("_ch"),
                     pl.col("channel_rank").fill_null(pl.col("rank")).alias("_cr"))
@@ -53,20 +56,16 @@ class PerWindowFusion:
 
 def load_feature_builder(feat_store_dir, a_clean, c_clean, h_clean):
     """从缓存加载 FeatureBuilder，预加载所有表到内存。"""
-    eval_cache_dir = str(pathlib.Path(OUTPUT_DIR) / "cache")
-    visual_svc = get_visual_service(eval_cache_dir, backbone=VISUAL_BACKBONE)
+    visual_svc = get_visual_service(backbone=VISUAL_BACKBONE)
     user_idx = UserIndex(h_clean)
     feat_builder = FeatureBuilder.from_cache(
         feat_store_dir, a_clean, c_clean, h_clean,
         visual_sim_service=visual_svc, user_index=user_idx)
 
-    # 预加载 Feature Store 表到内存
+    # 预加载 Feature Store 表到内存（user_item_dates 保留 lazy scan，按 batch 谓词下推）
     for name in ["user_feat", "user_price", "fav", "cust_profile", "user_season", "user_season_div"]:
         feat_builder._fs_paths.pop(name, None)
-    uidt_path = os.path.join(feat_store_dir, "user_item_dates.parquet")
-    if os.path.exists(uidt_path) and feat_builder._user_item_dates_df is None:
-        feat_builder._user_item_dates_df = pl.read_parquet(uidt_path)
-        feat_builder._fs_paths.pop("user_item_dates", None)
+    # user_item_dates: 不 eager load（117 MB → 0 MB），_get_user_table 通过 _load_for_batch 按需读取
     if feat_builder._user_cat_flat_dir is not None:
         cat_dfs = []
         for cat in feat_builder._cat_cols:

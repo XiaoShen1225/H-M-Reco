@@ -106,7 +106,7 @@ Recall@K = (1 / |GT_users_with_items|) × Σ(u) |predicted_u[:K] ∩ GT_u| / |GT
 ```
 
 **计算范围**: `ground_truth_from_transactions(valid)` 中的**全体验证期买家**（~75,481 人）。
-**当前融合 Recall@300**: ~28%（8 通道加权融合后）。
+**当前融合 Recall@300**: ~21.7%（6 通道加权 RRF 融合后）。
 
 ### 2.4 指标适用范围对比
 
@@ -125,12 +125,12 @@ Recall@K = (1 / |GT_users_with_items|) × Σ(u) |predicted_u[:K] ∩ GT_u| / |GT
 MAP@12 ≤ Recall@300（理论上限）
 
 因为: 若 GT 商品不在 300 候选池中 → 必不在 top-12 → AP=0
-     若所有 GT 都在候选池但排序随机 → MAP@12 ≈ Recall@300 × (12/300) ≈ 0.28 × 0.04 ≈ 0.011
+     若所有 GT 都在候选池但排序随机 → MAP@12 ≈ Recall@300 × (12/300) ≈ 0.217 × 0.04 ≈ 0.009
      若排序完美                     → MAP@12 ≈ Recall@300（理想上限）
      
-实际 MAP@12 ≈ 0.0367，说明:
+实际 MAP@12 ≈ 0.032，说明:
   - 排序器从 300 候选中有效地把 GT 商品提到了前 12
-  - 瓶颈在召回端: 28% 的 GT 被覆盖，但其中只有 ~13% 能排到 top-12
+  - 瓶颈在召回端: 21.7% 的 GT 被覆盖，但其中只有 ~15% 能排到 top-12
   - 改善方向: 提高 Recall@300 → 更多 GT 进候选池 → MAP 自然提升
 ```
 
@@ -144,7 +144,7 @@ MAP@12 ≤ Recall@300（理论上限）
 
 | 命令 | 功能 | 模式 |
 |------|------|------|
-| `python scripts/prepare.py` | 8 通道召回 + RRF 融合 + Feature Store | eval |
+| `python scripts/prepare.py` | 多通道召回 + RRF 融合 + Feature Store | eval |
 | `python scripts/prepare.py --submit` | 同上，全量用户 | submission |
 | `python scripts/train.py` | 时序隔离训练 LightGBM → `lgb_model.txt` | eval |
 | `python scripts/train.py --cv` | 五折交叉验证 | eval |
@@ -159,7 +159,7 @@ MAP@12 ≤ Recall@300（理论上限）
 | `python scripts/tune.py --mode channel-weights -n 50` | Optuna 调通道权重 (MAP@12) | eval |
 | `python scripts/tune.py --mode lgb -s 0.1 -t 50` | Optuna 调 LightGBM 超参 | eval |
 | `python scripts/permutation_importance.py -n 3000` | Permutation Importance 特征审计 | eval |
-| `python scripts/sort_channels.py --full` | 8 通道 parquet 按 user_id 排序 | submission |
+| `python scripts/sort_channels.py --full` | 通道 parquet 按 user_id 排序 | submission |
 
 ### 3.1 场景一：首次运行 (First Run)
 

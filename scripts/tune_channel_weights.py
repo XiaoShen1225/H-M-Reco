@@ -1,13 +1,13 @@
-"""Optuna 调优通道权重，优化端到端 MAP@12（内存内快速评估）
+"""Optuna 调优通道权重，优化 R@500（纯召回评估，无需训练 LGBM）
 
 用法:
-    python scripts/tune_channel_weights.py -n 50      # 搜索最优权重
-    python scripts/tune_channel_weights.py -n 100     # 更多 trial
-    python scripts/tune_channel_weights.py --validate  # Top-3 权重 10 窗口验证
+    python scripts/tune_channel_weights.py -n 50              # 全用户搜索
+    python scripts/tune_channel_weights.py --tier low -n 50   # 分 tier 搜索
+    python scripts/tune_channel_weights.py --all-tiers -n 30  # 依次搜 low/mid/high
 
-每个 trial ~60s: 融合(5s) + 特征加载(2s) + 样本构建(15s) + 训练(20s) + 评估(10s)
+每个 trial ~2s: 融合(1s) + R@500 计算(1s)，无需特征/训练/预测。
 """
-import sys, os, re, time, json, gc, argparse, pathlib
+import sys, os, time, json, gc, argparse, pathlib
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, "src"))
@@ -17,60 +17,47 @@ import numpy as np
 import polars as pl
 from datetime import timedelta
 
-from hm_recommender.config import (
-    OUTPUT_DIR, RANDOM_SEED, TOP_K,
-    TRAIN_CHUNK_USERS, RECALL_CANDIDATE_LIMIT,
-)
+from hm_recommender.config import OUTPUT_DIR, RANDOM_SEED, RECALL_CANDIDATE_LIMIT
 from hm_recommender.cache import CacheLayout
 from hm_recommender.data import DataContext, TransactionCleaner
-from hm_recommender.models import TrainingSampleBuilder, LGBMRanker
-from hm_recommender.evaluation import ground_truth_from_transactions, mapk
-from hm_recommender.evaluation.cv_utils import load_feature_builder, PerWindowFusion
+from hm_recommender.evaluation import ground_truth_from_transactions
 from hm_recommender.recall.fusion import MultiRecallFusion, CachedChannel
 from hm_recommender.experiment import ChannelRegistry
-from hm_recommender.pipeline import _predict_loop, _cold_start_fill, _simple_holdout_split
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 CHANNEL_NAMES = ChannelRegistry().enabled_names()
 CV_CACHE = pathlib.Path(OUTPUT_DIR) / "cache_cv"
-EXP_PATH = pathlib.Path(BASE) / "src/hm_recommender/experiment.py"
-ORIG_EXP = EXP_PATH.read_text(encoding="utf-8")
-
-# ── 快速评估配置 ──
-N_TRAIN_USERS = 5000
-N_EVAL_USERS = 2000
+TIERS = ["low", "mid", "high"]
+# 非相邻窗口，保证泛化验证
+EVAL_CUTOFFS = [0, 21, 42]
 
 
-def _set_weights(weights):
-    content = EXP_PATH.read_text(encoding="utf-8")
-    for ch, w in weights.items():
-        content = re.sub(
-            rf'("{ch}"\s*:\s*\{{\s*"module".*?"weight":\s*)\d+',
-            rf'\g<1>{w}',
-            content,
-        )
-    EXP_PATH.write_text(content, encoding="utf-8")
+def _recall_at_ks(cands_dict, gt, ks=(100, 300, 500)):
+    """计算多个 Recall@k: cands_dict {uid: [items]}, gt {uid: set(items)}"""
+    total_gt = 0
+    hits = {k: 0 for k in ks}
+    for uid, true_items in gt.items():
+        if uid not in cands_dict:
+            continue
+        total_gt += len(true_items)
+        cands = cands_dict[uid]
+        for k in ks:
+            hits[k] += len(set(cands[:k]) & true_items)
+    denom = max(1, total_gt)
+    return {k: round(hits[k] / denom, 6) for k in ks}
 
 
-def _restore_weights():
-    EXP_PATH.write_text(ORIG_EXP, encoding="utf-8")
-
-
-# ──────────── 全局共享数据 (加载一次) ────────────
+# ──────────── 全局共享数据 ────────────
 
 print("加载共享数据 ...", flush=True)
 t0 = time.time()
-os.environ["HM_CV_CUTOFF_DAYS"] = "0"
-_ctx = DataContext()
-_articles_clean = _ctx.articles_clean
-_customers_clean = _ctx.customers_clean
-_tx_int = _ctx.transactions_raw
-_s2i = _ctx.str_to_int
+ctx = DataContext(cache_layout=CacheLayout.from_window(0))
+_user_tier_df = ctx.user_freq_tier
 
-# 预加载各 cutoff 的通道 parquet
+# 通道缓存 (只加载需要的 cutoff)
 _CHANNEL_CACHE = {}
-for _c in [0, 7, 14, 21]:
+for _c in EVAL_CUTOFFS:
     _ch_dir = CV_CACHE / f"cutoff_{_c}d" / "recall_channels"
     _cached = {}
     for _ch in CHANNEL_NAMES:
@@ -79,140 +66,94 @@ for _c in [0, 7, 14, 21]:
             _cached[_ch] = CachedChannel(_ch, str(_p))
     _CHANNEL_CACHE[_c] = _cached
 
-# 预加载各 cutoff 的 Feature Store + 交易数据（复用 DataContext 的静态清洗结果）
-_MAX_DATE = _tx_int["t_dat"].max()
-_CUTOFF_DATA = {}
-for _c in [0, 7, 14]:
-    os.environ["HM_CV_CUTOFF_DAYS"] = str(_c)
-    _cd = CacheLayout.from_env()
+# GT 数据 (只需 valid transactions + GT)
+# 注: transactions_raw 的 customer_id 已是 Int32, GT keys 直接就是 int
+_MAX_DATE = ctx.transactions_raw["t_dat"].max()
+_CUTOFF_GT = {}
+for _c in EVAL_CUTOFFS:
     _ref = _MAX_DATE - timedelta(days=_c)
     _vs = _ref - timedelta(days=7)
     _ve = _ref
-    _h = _tx_int.filter(pl.col("t_dat") < _vs)
-    _v = _tx_int.filter((pl.col("t_dat") >= _vs) & (pl.col("t_dat") <= _ve))
-    _tc = TransactionCleaner().fit(_h)
-    _h_cl = _tc.transform(_h, filter_price=False)
+    _v = ctx.transactions_raw.filter(
+        (pl.col("t_dat") >= _vs) & (pl.col("t_dat") <= _ve))
+    _tc = TransactionCleaner().fit(ctx.transactions_raw.filter(pl.col("t_dat") < _vs))
     _v_cl = _tc.transform(_v, filter_price=False)
-    _gt = ground_truth_from_transactions(_v_cl)
-    _fb = load_feature_builder(_cd.feat_store_dir, _articles_clean, _customers_clean, _h_cl)
-    _trending = (_h_cl["article_id"].value_counts()
-                 .head(max(RECALL_CANDIDATE_LIMIT, 12))["article_id"].to_list())
-    _CUTOFF_DATA[_c] = dict(
-        feat_builder=_fb, gt=_gt, v_clean=_v_cl, h_cl=_h_cl,
-        trending=_trending, rec_cache_dir=_cd.recall_cache_dir,
-        feat_store_dir=_cd.feat_store_dir,
-    )
+    _CUTOFF_GT[_c] = ground_truth_from_transactions(_v_cl)
     del _tc
-del _tx_int
+
+del ctx
 gc.collect()
 print(f"  就绪 ({time.time()-t0:.0f}s)")
 
 
-def _fuse_and_eval(cutoff, weights):
-    """用指定权重融合通道并评估 MAP@12。返回 (map12, preds_dict)。"""
+def _fuse_and_eval(cutoff, weights, tier=None):
+    """融合通道并计算 R@500。tier 为 None 时评估全量用户。"""
     cached = _CHANNEL_CACHE[cutoff]
-    budgets = {ch: 300 for ch in CHANNEL_NAMES}
     fusion = MultiRecallFusion(
-        channels=cached, budgets=budgets, weights=weights,
-        track_meta=True, fusion_strategy="weighted_rrf",
+        channels=cached, budgets={ch: 300 for ch in CHANNEL_NAMES},
+        weights=weights, track_meta=False, fusion_strategy="weighted_rrf",
     )
+    gt_full = _CUTOFF_GT[cutoff]
+    all_users = sorted(gt_full.keys())
 
-    cdata = _CUTOFF_DATA[cutoff]
-    v_clean = cdata["v_clean"]
-    gt = cdata["gt"]
-    gt_users = sorted(gt.keys())
+    # 按 tier 过滤
+    if tier is not None:
+        tier_users = set(
+            _user_tier_df.filter(pl.col("freq_tier") == tier)["user_id"].to_list())
+        gt_sub = {u: gt_full[u] for u in all_users if u in tier_users}
+    else:
+        gt_sub = gt_full
 
-    if N_TRAIN_USERS < len(gt_users):
+    # 抽样 (加速评估)
+    gt_users = sorted(gt_sub.keys())
+    if len(gt_users) > 5000:
         rng = np.random.RandomState(RANDOM_SEED)
-        sampled = set(rng.choice(gt_users, size=N_TRAIN_USERS, replace=False).tolist())
-        v_clean = v_clean.filter(pl.col("customer_id").is_in(sampled))
-        gt_sub = {u: gt[u] for u in sampled if u in gt}
-        gt_users = sorted(gt_sub.keys())
-    else:
-        gt_sub = gt
+        sampled = set(rng.choice(gt_users, size=5000, replace=False).tolist())
+        gt_sub = {u: gt_sub[u] for u in sampled}
 
-    # 融合 (内存)
-    all_users = v_clean["customer_id"].unique().to_list()
-    cands, meta = fusion.recall_many_with_meta(all_users, limit=300)
-    cands_df = cands.with_columns(pl.col("user_id").alias("customer_id")).drop("user_id")
-    if meta is not None:
-        meta_df = meta.with_columns(pl.col("user_id").alias("customer_id")).drop("user_id")
-    else:
-        meta_df = None
-
-    # 写临时文件 (TrainingSampleBuilder 需要 parquet 路径)
-    rec_dir = cdata["rec_cache_dir"]
-    cands_path = pathlib.Path(rec_dir) / "recall_cands.parquet"
-    meta_path = pathlib.Path(rec_dir) / "recall_meta.parquet"
-    cands_df.write_parquet(str(cands_path))
-    if meta_df is not None:
-        meta_df.write_parquet(str(meta_path))
-
-    # 训练样本
-    cands_lazy = pl.scan_parquet(str(cands_path))
-    meta_lazy = pl.scan_parquet(str(meta_path)) if meta_path.exists() else None
-    sample_builder = TrainingSampleBuilder(None, cdata["feat_builder"], v_clean)
-    samples = sample_builder.build(
-        chunk_users=TRAIN_CHUNK_USERS, cands_lazy=cands_lazy, meta_lazy=meta_lazy)
-
-    # 时序训练/验证切分 (R207: 禁止随机切分)
-    train_df, valid_df = _simple_holdout_split(samples, v_clean)
-    ranker = LGBMRanker()
-    ranker.fit(train_df, valid_df, n_models=1)
-
-    # 评估
-    eval_ids = sorted(gt_users)
-    if N_EVAL_USERS < len(eval_ids):
-        rng2 = np.random.RandomState(RANDOM_SEED + 1)
-        eval_ids = sorted(rng2.choice(eval_ids, size=N_EVAL_USERS, replace=False).tolist())
-
-    pf = PerWindowFusion(rec_dir, item_pop=cdata["trending"])
-    subs, _ = _predict_loop(pf, cdata["feat_builder"], ranker, eval_ids, top_k=TOP_K)
-    subs = _cold_start_fill(subs, _customers_clean, cdata["trending"], pf,
-                            top_k=TOP_K, target_users=set(eval_ids))
-
-    preds = {}
-    for s in subs:
-        preds[s["customer_id"]] = [int(a) for a in s["prediction"].split()]
-    eg = {u: gt_sub[u] for u in eval_ids if u in gt_sub}
-    ep = {u: p for u, p in preds.items() if u in eg}
-
-    del samples, ranker, cands_df
-    gc.collect()
-
-    return round(mapk(eg, ep, k=12), 6)
+    cands = fusion.recall_many(list(gt_sub.keys()), limit=500)
+    recalls = _recall_at_ks(cands, gt_sub)
+    return recalls  # {"R@100": ..., "R@300": ..., "R@500": ...}
 
 
 def objective(trial):
     weights = {ch: trial.suggest_int(ch, 1, 15) for ch in CHANNEL_NAMES}
     t0 = time.time()
-
-    maps = []
-    for cutoff in [0, 7, 14]:
-        m = _fuse_and_eval(cutoff, weights)
-        maps.append(m)
-
-    score = float(np.mean(maps))
+    all_recalls = {k: [] for k in (100, 300, 500)}
+    for c in EVAL_CUTOFFS:
+        r = _fuse_and_eval(c, weights, tier=_ACTIVE_TIER)
+        for k, v in r.items():
+            all_recalls[k].append(v)
+    score = float(np.mean(all_recalls[500]))  # 优化目标: R@500
     w_str = ",".join(f"{ch}={weights[ch]}" for ch in CHANNEL_NAMES)
-    print(f"  [{trial.number:>3}] w=[{w_str}] "
-          f"MAP@12={score:.6f} (avg of {maps}) ({time.time()-t0:.0f}s)",
-          flush=True)
-
+    tier_tag = f"[{_ACTIVE_TIER}] " if _ACTIVE_TIER else ""
+    r_str = " ".join(f"R@{k}={np.mean(v):.4f}" for k, v in all_recalls.items())
+    print(f"  [{trial.number:>3}] {tier_tag}w=[{w_str}] "
+          f"{r_str} ({time.time()-t0:.0f}s)", flush=True)
     return score
 
 
 def main():
+    global _ACTIVE_TIER
     p = argparse.ArgumentParser()
     p.add_argument("-n", type=int, default=50)
-    p.add_argument("--validate", action="store_true")
+    p.add_argument("--tier", choices=TIERS, default=None,
+                   help="仅优化指定频次分层")
+    p.add_argument("--all-tiers", action="store_true",
+                   help="依次搜索 low/mid/high 三层权重")
     args = p.parse_args()
 
-    os.environ.pop("HM_CV_CUTOFF_DAYS", None)
-    print(f"\n通道权重调优: {args.n} trials, "
-          f"评估窗口=[0,7,14], {N_TRAIN_USERS}训练/{N_EVAL_USERS}评估用户")
-    print(f"通道: {CHANNEL_NAMES}\n")
+    tiers_to_run = TIERS if args.all_tiers else ([args.tier] if args.tier else [None])
 
-    try:
+    all_results = {}
+    for tier in tiers_to_run:
+        _ACTIVE_TIER = tier
+        tier_tag = f" [tier={tier}]" if tier else ""
+        print(f"\n{'='*60}")
+        print(f"通道权重调优{tier_tag}: {args.n} trials, "
+              f"窗口={EVAL_CUTOFFS}, 优化目标=R@500")
+        print(f"通道: {CHANNEL_NAMES}\n")
+
         study = optuna.create_study(
             direction="maximize",
             sampler=optuna.samplers.TPESampler(seed=610),
@@ -220,39 +161,32 @@ def main():
         study.optimize(objective, n_trials=args.n, show_progress_bar=False)
 
         best = {ch: study.best_params[ch] for ch in CHANNEL_NAMES}
-        print(f"\n{'='*60}")
-        print(f"最佳权重 (MAP@12={study.best_value:.6f}):")
+        print(f"\n最佳权重{tier_tag} (R@500={study.best_value:.4f}):")
         print(f"  {best}")
 
-        result_path = pathlib.Path(BASE) / "output/tune_channel_weights_best.json"
+        result_path = pathlib.Path(BASE) / "output" / (
+            f"tune_channel_weights_{tier}.json" if tier
+            else "tune_channel_weights_best.json")
         result_path.parent.mkdir(parents=True, exist_ok=True)
         with open(result_path, "w") as f:
             json.dump({
-                "map12_avg": float(study.best_value),
+                "r500_avg": float(study.best_value),
+                "tier": tier,
                 "weights": best,
-                "budgets": {ch: 300 for ch in CHANNEL_NAMES},
             }, f, indent=2)
-        print(f"\n保存: {result_path}")
+        print(f"  保存: {result_path}")
 
-        # Top-5
-        print("\nTop-5 trials:")
-        for i, t in enumerate(sorted(study.trials, key=lambda x: x.value, reverse=True)[:5]):
+        # Top-3
+        for i, t in enumerate(sorted(study.trials, key=lambda x: x.value, reverse=True)[:3]):
             w = {ch: t.params[ch] for ch in CHANNEL_NAMES}
-            print(f"  #{i+1} MAP@12={t.value:.6f}  w={w}")
+            print(f"  #{i+1} R@500={t.value:.4f}  w={w}")
 
-        # 应用最佳权重
-        _set_weights(best)
-        print(f"\n最佳权重已写入 experiment.py")
+        all_results[tier or "all"] = best
 
-        if args.validate:
-            print(f"\n{'='*60}")
-            print("完整 10 窗口验证")
-            print(f"  请手动执行: train.py --cv  (五折交叉验证)")
-            print(f"{'='*60}")
-
-    finally:
-        _restore_weights()
-        os.environ.pop("HM_CV_CUTOFF_DAYS", None)
+    if args.all_tiers:
+        print(f"\n{'='*60}")
+        print("三层权重汇总 (供 experiment.py TIER_WEIGHTS 使用):")
+        print(f"  {all_results}")
 
 
 if __name__ == "__main__":

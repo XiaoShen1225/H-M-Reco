@@ -19,6 +19,7 @@ def _tune_recall(args):
     import numpy as np
     from datetime import timedelta
 
+    from hm_recommender.cache import CacheLayout
     from hm_recommender.config import RECALL_CANDIDATE_LIMIT, RANDOM_SEED
     from hm_recommender.data import DataContext, TransactionCleaner
     from hm_recommender.evaluation import ground_truth_from_transactions, recall_at_k
@@ -36,7 +37,7 @@ def _tune_recall(args):
 
     # ── 预加载共享数据 (DataContext 一站式) ──
     print("加载共享数据...")
-    ctx = DataContext()
+    ctx = DataContext(cache_layout=CacheLayout.from_window(0))
     transactions = ctx.transactions_raw
     max_date = transactions["t_dat"].max()
     str_to_int = ctx.str_to_int
