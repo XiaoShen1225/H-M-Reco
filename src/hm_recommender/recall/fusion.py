@@ -233,6 +233,84 @@ class MultiRecallFusion:
 
         return cands, meta
 
+    @staticmethod
+    def fuse_lazy_weighted_rrf(lazy_frames, limit=None, k=60):
+        """向量化加权 RRF 融合（Lazy 版本）—— 单次 collect。
+
+        接受已添加 score/channel 列的 LazyFrame 列表，
+        内部 pl.concat → group_by.agg → group_by.head → 单次 .collect()。
+        消除中间 6+1 次 DataFrame 物化。
+        """
+        if limit is None:
+            limit = RECALL_CANDIDATE_LIMIT
+
+        if not lazy_frames:
+            return {}, {}
+
+        combined = pl.concat(lazy_frames)
+        agg = combined.group_by(["user_id", "article_id"]).agg([
+            pl.col("score").sum(),
+            pl.col("channel").sort_by("rank").first().alias("best_ch"),
+            pl.col("rank").min().alias("best_ch_rank"),
+        ])
+        topk = (
+            agg.sort(["user_id", "score"], descending=[False, True])
+            .group_by("user_id")
+            .agg([
+                pl.col("article_id").head(limit),
+                pl.col("best_ch").head(limit),
+                pl.col("best_ch_rank").head(limit),
+            ])
+            .collect()  # 单次物化点（禁止 streaming=True，R109）
+        )
+
+        cands = {}
+        meta = {}
+        for row in topk.iter_rows(named=True):
+            uid = int(row["user_id"])
+            aids = [int(a) for a in row["article_id"]]
+            chs = row["best_ch"]
+            ch_ranks = row["best_ch_rank"]
+            cands[uid] = aids
+            meta[uid] = {}
+            for i, (aid, ch, cr) in enumerate(zip(aids, chs, ch_ranks)):
+                meta[uid][aid] = {"channel": ch, "rank": i, "channel_rank": int(cr)}
+
+        return cands, meta
+
+    @staticmethod
+    def fuse_lazy_weighted_rrf_df(lazy_frames, limit=None, k=60):
+        """Lazy RRF 融合 → DataFrame（跳过 Python dict 中间层）。
+
+        返回 DataFrame: [user_id, article_ids(list), best_chs(list), best_ch_ranks(list)]
+        调用方直接 select/explode 写出 parquet，消除 iter_rows() 往返。
+        """
+        if limit is None:
+            limit = RECALL_CANDIDATE_LIMIT
+
+        if not lazy_frames:
+            return pl.DataFrame(
+                schema={"user_id": pl.Int32, "article_id": pl.List(pl.Int32),
+                        "best_ch": pl.List(pl.Utf8), "best_ch_rank": pl.List(pl.Int32)}
+            )
+
+        return (
+            pl.concat(lazy_frames)
+            .group_by(["user_id", "article_id"]).agg([
+                pl.col("score").sum(),
+                pl.col("channel").sort_by("rank").first().alias("best_ch"),
+                pl.col("rank").min().alias("best_ch_rank"),
+            ])
+            .sort(["user_id", "score"], descending=[False, True])
+            .group_by("user_id")
+            .agg([
+                pl.col("article_id").head(limit),
+                pl.col("best_ch").head(limit),
+                pl.col("best_ch_rank").head(limit),
+            ])
+            .collect()
+        )
+
     def recall_one(self, user_id, limit: int | None = None) -> list[int]:
         """Union + dedup 召回（单用户）"""
         if limit is None:

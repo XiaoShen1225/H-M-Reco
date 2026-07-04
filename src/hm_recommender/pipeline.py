@@ -870,43 +870,49 @@ class Pipeline:
             ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
             channel_lazy[ch_name] = pl.scan_parquet(ch_path)
 
-        CHUNK = 20000 if self.cache.is_submission else len(all_users)
+        CHUNK = 40000 if self.cache.is_submission else len(all_users)
         for ci in range(0, len(all_users), CHUNK):
             print(f"  chunk {ci//CHUNK}/{len(all_users)//CHUNK}...", flush=True)
             chunk = all_users[ci:ci + CHUNK]
             chunk_min, chunk_max = chunk[0], chunk[-1]
-            channel_dfs = {}
+            lazy_frames = []
             for ch_name, lazy_df in channel_lazy.items():
-                df = (lazy_df
-                      .filter((pl.col("user_id") >= chunk_min) & (pl.col("user_id") <= chunk_max))
-                      .sort(["user_id", "rank"]).collect())
-                if df.height > 0:
-                    channel_dfs[ch_name] = df
-            if not channel_dfs:
-                continue
-            cands_chunk, meta_chunk = MultiRecallFusion.fuse_dataframes_weighted_rrf(
-                channel_dfs, weights, limit=RECALL_CANDIDATE_LIMIT)
-            del channel_dfs
-            if cands_chunk:
-                cand_rows = [{"customer_id": uid, "article_ids": aids}
-                            for uid, aids in cands_chunk.items()]
-                cand_path = str(tmpdir / f"cand_{ci//CHUNK:05d}.parquet")
-                pl.DataFrame(cand_rows).write_parquet(cand_path)
+                w = weights.get(ch_name, 1)
+                lf = (
+                    lazy_df
+                    .filter((pl.col("user_id") >= chunk_min) & (pl.col("user_id") <= chunk_max))
+                    .sort(["user_id", "rank"])
+                    .with_columns([
+                        (pl.lit(w, dtype=pl.Float32) / (60 + 1.0 + pl.col("rank").cast(pl.Float32))).alias("score"),
+                        pl.lit(ch_name).alias("channel"),
+                    ])
+                    .select(["user_id", "article_id", "score", "rank", "channel"])
+                )
+                lazy_frames.append(lf)
+            topk_df = MultiRecallFusion.fuse_lazy_weighted_rrf_df(
+                lazy_frames, limit=RECALL_CANDIDATE_LIMIT)
+            del lazy_frames
+            if topk_df.height > 0:
+                cidx = ci // CHUNK
+                # 候选人 parquet: customer_id + article_ids(list)
+                cand_path = str(tmpdir / f"cand_{cidx:05d}.parquet")
+                topk_df.select([
+                    pl.col("user_id").alias("customer_id"),
+                    pl.col("article_id").alias("article_ids"),
+                ]).write_parquet(cand_path)
                 cand_parts.append(cand_path)
-            if meta_chunk:
-                meta_rows = []
-                for uid, meta in meta_chunk.items():
-                    for aid, info in meta.items():
-                        meta_rows.append({
-                            "customer_id": uid, "article_id": int(aid),
-                            "channel": info.get("channel", ""),
-                            "rank": info.get("rank", 0),
-                            "channel_rank": info.get("channel_rank", info.get("rank", 0)),
-                        })
-                meta_path_tmp = str(tmpdir / f"meta_{ci//CHUNK:05d}.parquet")
-                pl.DataFrame(meta_rows).write_parquet(meta_path_tmp)
+                # 元数据 parquet: explode → 每行一个 article
+                meta_path_tmp = str(tmpdir / f"meta_{cidx:05d}.parquet")
+                topk_df.select([
+                    pl.col("user_id").alias("customer_id"),
+                    pl.col("article_id"),
+                    pl.col("best_ch").alias("channel"),
+                    pl.col("best_ch_rank").alias("channel_rank"),
+                ]).explode(["article_id", "channel", "channel_rank"]).with_columns(
+                    pl.int_range(0, pl.len()).over("customer_id").alias("rank"),
+                ).write_parquet(meta_path_tmp)
                 meta_parts.append(meta_path_tmp)
-            del cands_chunk, meta_chunk
+            del topk_df
 
         if cand_parts:
             pl.scan_parquet(cand_parts).sink_parquet(cands_path, compression="zstd")
