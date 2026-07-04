@@ -112,15 +112,6 @@ DROPPED_FEATURES = {
     "user_basket_size_avg", "user_purchase_freq_trend",
 }
 
-# ── 分 tier 通道权重（Optuna 搜索，优化目标 R@500）───
-# low: ≤3 次购买, mid: 4-15 次, high: 16+ 次
-# 搜索命令: python scripts/tune_channel_weights.py --all-tiers -n 50
-TIER_WEIGHTS = {
-    "low":  {"trending": 12, "price_range": 7, "rule": 4, "cooccurrence": 3, "repurchase": 3, "profile": 1},
-    "mid":  {"trending": 14, "repurchase": 11, "rule": 6, "cooccurrence": 5, "profile": 4, "price_range": 2},
-    "high": {"trending": 12, "cooccurrence": 12, "rule": 9, "profile": 7, "repurchase": 4, "price_range": 3},
-}
-
 # ── 训练参数 ──────────────────────────────────────────
 LGB_NUM_ROUNDS = 1500
 LGB_EARLY_STOPPING = 15

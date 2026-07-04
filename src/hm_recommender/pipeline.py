@@ -785,7 +785,7 @@ class Pipeline:
     def build_recall_channels(self, force=False):
         """Phase 1a: 逐通道召回 → per-channel parquet。"""
         import os as _os
-        ch_cache_dir, _, channels_enabled, budgets, weights, target_users, channels = self._recall_setup()
+        ch_cache_dir, _, channels_enabled, budgets, _, target_users, channels = self._recall_setup()
         print(f"  目标用户: {len(target_users):,}")
 
         all_cached = all(
@@ -838,12 +838,17 @@ class Pipeline:
 
     def build_recall_fusion(self, force=False):
         """Phase 1b: RRF 融合 → recall_cands.parquet + recall_meta.parquet。
-
         前置: build_recall_channels() 已写入各通道 parquet。
-        支持 per-tier 权重：从 DataContext 获取用户频次分层，按层使用不同通道权重。
         """
         import os as _os, shutil as _shutil
-        ch_cache_dir, rec_cache_dir, channels_enabled, budgets, weights, _, _ = self._recall_setup()
+        ch_cache_dir = self.cache.channel_cache_dir
+        rec_cache_dir = self.cache.recall_cache_dir
+
+        registry = ChannelRegistry()
+        if self._disabled:
+            registry.disable(self._disabled)
+        channels_enabled = registry.enabled_names()
+        weights = registry.get_weights()
 
         cands_path = _os.path.join(rec_cache_dir, "recall_cands.parquet")
         meta_path = _os.path.join(rec_cache_dir, "recall_meta.parquet")
@@ -856,11 +861,6 @@ class Pipeline:
             .select("user_id").unique().collect()["user_id"].to_list())
         print(f"  融合用户: {len(all_users):,}")
 
-        # 用户频次分层 — 使用 Optuna 搜索的分 tier 权重
-        from hm_recommender.config import TIER_WEIGHTS
-        user_tier_df = self.ctx.user_freq_tier
-        tier_weights = TIER_WEIGHTS
-
         tmpdir = pathlib.Path(rec_cache_dir) / "_tmp_parts"
         tmpdir.mkdir(exist_ok=True)
         cand_parts, meta_parts = [], []
@@ -870,8 +870,9 @@ class Pipeline:
             ch_path = _os.path.join(ch_cache_dir, f"{ch_name}.parquet")
             channel_lazy[ch_name] = pl.scan_parquet(ch_path)
 
-        CHUNK = 10000 if self.cache.is_submission else len(all_users)
+        CHUNK = 20000 if self.cache.is_submission else len(all_users)
         for ci in range(0, len(all_users), CHUNK):
+            print(f"  chunk {ci//CHUNK}/{len(all_users)//CHUNK}...", flush=True)
             chunk = all_users[ci:ci + CHUNK]
             chunk_min, chunk_max = chunk[0], chunk[-1]
             channel_dfs = {}
@@ -884,8 +885,8 @@ class Pipeline:
             if not channel_dfs:
                 continue
             cands_chunk, meta_chunk = MultiRecallFusion.fuse_dataframes_weighted_rrf(
-                channel_dfs, weights, limit=RECALL_CANDIDATE_LIMIT,
-                tier_weights=tier_weights, user_tier_df=user_tier_df)
+                channel_dfs, weights, limit=RECALL_CANDIDATE_LIMIT)
+            del channel_dfs
             if cands_chunk:
                 cand_rows = [{"customer_id": uid, "article_ids": aids}
                             for uid, aids in cands_chunk.items()]
@@ -905,6 +906,7 @@ class Pipeline:
                 meta_path_tmp = str(tmpdir / f"meta_{ci//CHUNK:05d}.parquet")
                 pl.DataFrame(meta_rows).write_parquet(meta_path_tmp)
                 meta_parts.append(meta_path_tmp)
+            del cands_chunk, meta_chunk
 
         if cand_parts:
             pl.scan_parquet(cand_parts).sink_parquet(cands_path, compression="zstd")
