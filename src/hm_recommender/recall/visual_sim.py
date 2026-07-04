@@ -133,36 +133,36 @@ class VisualSimilarityService:
         -------
         max_sim, top3_mean, latest_sim : float32 arrays (len(candidate_aids),)
         """
-        # 限制已购种子数，避免内存爆炸
         MAX_SEEDS = 50
         purchased = list(user_purchased_aids)[-MAX_SEEDS:]
         seed_indices = [self._aid_to_idx.get(a) for a in purchased]
         seed_indices = [i for i in seed_indices if i is not None]
+        n = len(candidate_aids)
         if not seed_indices:
-            n = len(candidate_aids)
             return np.zeros(n, dtype="float32"), np.zeros(n, dtype="float32"), np.zeros(n, dtype="float32")
 
         cand_indices = [self._aid_to_idx.get(a) for a in candidate_aids]
         valid = [(j, ci) for j, ci in enumerate(cand_indices) if ci is not None]
         if not valid:
-            n = len(candidate_aids)
             return np.zeros(n, dtype="float32"), np.zeros(n, dtype="float32"), np.zeros(n, dtype="float32")
 
         js, cis = zip(*valid)
-        c_vecs = self._embeddings[list(cis)]        # (n_valid, dim)
-        s_vecs = self._embeddings[seed_indices]      # (n_seeds, dim)
-        sim_matrix = c_vecs @ s_vecs.T               # (n_valid, n_seeds)
+        c_vecs = np.take(self._embeddings, list(cis), axis=0)
+        s_vecs = np.take(self._embeddings, seed_indices, axis=0)
+        sim_matrix = c_vecs @ s_vecs.T
 
-        max_sim = np.zeros(len(candidate_aids), dtype="float32")
-        top3_mean = np.zeros(len(candidate_aids), dtype="float32")
-        latest_sim = np.zeros(len(candidate_aids), dtype="float32")
+        max_sim = np.zeros(n, dtype="float32")
+        top3_mean = np.zeros(n, dtype="float32")
+        latest_sim = np.zeros(n, dtype="float32")
 
-        sim_np = sim_matrix  # already numpy
-        max_sim[list(js)] = sim_np.max(axis=1)
-        # top-3 mean (or less if fewer seeds)
+        js_arr = np.array(js, dtype=np.int32)
+        max_sim[js_arr] = sim_matrix.max(axis=1)
         n_top = min(3, len(seed_indices))
-        top3_mean[list(js)] = np.sort(sim_np, axis=1)[:, -n_top:].mean(axis=1)
-        latest_sim[list(js)] = sim_np[:, -1]  # last seed = most recent purchase
+        if n_top >= len(seed_indices):
+            top3_mean[js_arr] = sim_matrix.mean(axis=1)
+        else:
+            top3_mean[js_arr] = np.partition(sim_matrix, -n_top, axis=1)[:, -n_top:].mean(axis=1)
+        latest_sim[js_arr] = sim_matrix[:, -1]
 
         return max_sim, top3_mean, latest_sim
 

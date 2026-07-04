@@ -2297,10 +2297,10 @@ class FeatureBuilder(BaseEstimator, TransformerMixin):
                         continue
                     max_sim, top3_mean, latest_sim = self._visual_sim.user_sim_scores(
                         purchased, cand_aids)
-                    for j, idx in enumerate(row_indices):
-                        vis_max[idx] = max_sim[j]
-                        vis_top3[idx] = top3_mean[j]
-                        vis_latest[idx] = latest_sim[j]
+                    ri = np.array(row_indices, dtype=np.int32)
+                    vis_max[ri] = max_sim
+                    vis_top3[ri] = top3_mean
+                    vis_latest[ri] = latest_sim
                 del ug
             except MemoryError:
                 import sys
