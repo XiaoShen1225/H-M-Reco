@@ -119,12 +119,7 @@ class CandidateGenerator(AbstractRecallChannel):
         u_ptypes = self._user_ptypes.get(int_uid, frozenset())
         u_igroups = self._user_igroups.get(int_uid, frozenset())
         purchased_arr = self._user_purchased.get(int_uid)
-
-        def _not_purchased(aid):
-            if purchased_arr is None:
-                return True
-            idx = np.searchsorted(purchased_arr, aid)
-            return idx >= len(purchased_arr) or purchased_arr[idx] != aid
+        purchased_set = set(purchased_arr.tolist()) if purchased_arr is not None else set()
 
         if not u_ptypes and not u_igroups:
             return list(self._item_pop.head(k)["article_id"].to_list())
@@ -132,19 +127,19 @@ class CandidateGenerator(AbstractRecallChannel):
         used = set()
         result = []
 
-        # 辅助：从 type_pop 中取前 n 个未购买商品（早停，不扫描全量列表）
+        # 辅助：从 type_pop 中取前 n 个未购买商品（用 set 替代 np.searchsorted，O(1) 每次）
         def _take_unpurchased(type_name, n):
             pool = []
             for a in self._type_pop.get(type_name, []):
-                if _not_purchased(a):
+                if a not in purchased_set:
                     pool.append(a)
                     if len(pool) >= n:
                         break
             return pool
 
-        # Phase 1: product_type_name first
+        # Phase 1: product_type_name first (排序保证跨进程确定性)
         if u_ptypes:
-            ptype_list = list(u_ptypes)
+            ptype_list = sorted(u_ptypes)
             k_ptype = max(10, int(k * 0.7) // len(ptype_list) + 1)
             ptype_pools = {}
             for t in ptype_list:
@@ -176,7 +171,7 @@ class CandidateGenerator(AbstractRecallChannel):
         # Phase 2: fill remaining with index_group_name
         remaining = k - len(result)
         if remaining > 0 and u_igroups:
-            igroup_list = list(u_igroups - u_ptypes)
+            igroup_list = sorted(u_igroups - u_ptypes)
             if igroup_list:
                 k_igroup = max(10, remaining // len(igroup_list) + 1)
                 igroup_pools = {}

@@ -216,40 +216,61 @@ class CooccurrenceRecall(AbstractRecallChannel):
 
         result = {}
         sim = self._sim_matrix
+        n_items = sim.shape[1]
+        # 预取 CSR 内部数组，避免属性访问开销
+        sim_indptr = sim.indptr
+        sim_indices = sim.indices
+        sim_data = sim.data
 
         for uid in user_ids:
             uid_int = int(uid)
-            seed_indices = []
             if self._user_index is not None:
                 items = self._user_index.get_items(uid_int)
+                seed_indices = []
                 for aid in items:
                     idx = self._item_to_idx.get(int(aid))
                     if idx is not None:
                         seed_indices.append(idx)
+            else:
+                seed_indices = []
 
             if not seed_indices:
                 result[uid_int] = self._global_pop[:k]
                 continue
 
-            sub_sim = sim[seed_indices]
-            scores = np.array(sub_sim.sum(axis=0)).ravel()
+            # 直接从 CSR 内部数组聚合到 compact 空间，避免 105K dense 数组
+            cols_parts = [sim_indices[sim_indptr[s]:sim_indptr[s + 1]] for s in seed_indices]
+            score_parts = [sim_data[sim_indptr[s]:sim_indptr[s + 1]] for s in seed_indices]
+            cols_parts = [c for c in cols_parts if len(c) > 0]
+            if not cols_parts:
+                result[uid_int] = self._global_pop[:k]
+                continue
 
-            for idx in seed_indices:
-                scores[idx] = -np.inf
+            all_cols = np.concatenate(cols_parts)
+            all_scores = np.concatenate(score_parts)
+            # compact: 只聚合用户实际触碰的列，通常 ~20K（vs 105K 全集）
+            unique_cols, inverse = np.unique(all_cols, return_inverse=True)
+            agg_scores = np.bincount(inverse, weights=all_scores, minlength=len(unique_cols)).astype(np.float32)
 
-            n_needed = min(k, int(np.sum(scores > 0)))
+            # 置零 seed items
+            for s in seed_indices:
+                pos = np.searchsorted(unique_cols, s)
+                if pos < len(unique_cols) and unique_cols[pos] == s:
+                    agg_scores[pos] = -np.inf
+
+            n_needed = min(k, int(np.sum(agg_scores > 0)))
             if n_needed == 0:
                 result[uid_int] = self._global_pop[:k]
                 continue
 
-            top_indices = np.argpartition(-scores, min(n_needed, len(scores)) - 1)[:n_needed]
-            top_indices = top_indices[np.argsort(-scores[top_indices])]
+            top_pos = np.argpartition(-agg_scores, n_needed - 1)[:n_needed]
+            top_pos = top_pos[np.argsort(-agg_scores[top_pos])]
 
             top = []
-            for idx in top_indices:
-                if scores[idx] <= 0:
+            for pos in top_pos:
+                if agg_scores[pos] <= 0:
                     break
-                aid = self._idx_to_item.get(idx)
+                aid = self._idx_to_item.get(int(unique_cols[pos]))
                 if aid is not None:
                     top.append(aid)
                     if len(top) >= k:

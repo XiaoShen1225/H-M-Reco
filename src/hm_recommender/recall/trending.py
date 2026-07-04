@@ -124,17 +124,12 @@ class TrendingRecall(AbstractRecallChannel):
         u_igroups = self._user_igroups.get(int_uid, frozenset())
 
         purchased_arr = self._user_purchased.get(int_uid)
-
-        def _not_purchased(aid):
-            if purchased_arr is None:
-                return True
-            idx = np.searchsorted(purchased_arr, aid)
-            return idx >= len(purchased_arr) or purchased_arr[idx] != aid
+        purchased_set = set(purchased_arr.tolist()) if purchased_arr is not None else set()
 
         used = set()
         result = []
 
-        all_types = list(u_ptypes) + [t for t in u_igroups if t not in u_ptypes]
+        all_types = sorted(u_ptypes) + sorted(t for t in u_igroups if t not in u_ptypes)
         if not all_types:
             return self._cold_list[:k]
 
@@ -147,7 +142,7 @@ class TrendingRecall(AbstractRecallChannel):
                     continue
                 pool = self._type_items.get(t, [])
                 p = ptrs[t]
-                while p < len(pool) and (pool[p] in used or not _not_purchased(pool[p])):
+                while p < len(pool) and (pool[p] in used or pool[p] in purchased_set):
                     p += 1
                 if p >= len(pool):
                     active.discard(t)
