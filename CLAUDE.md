@@ -10,7 +10,7 @@
 
 ## 项目一句话
 
-H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（本地最佳 ~0.0370，LB 最佳 0.02540）。
+H&M 时尚推荐系统，Kaggle 竞赛级别，目标 MAP@12 > 0.03（本地最佳 ~0.0372，LB 最佳 0.03105）。
 
 ## 命令
 
@@ -75,7 +75,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 | 验证期买家 | ~75,481 | 数据最后 7 天有购买的用户 |
 | GT | per-user set | 验证期内用户实际购买的商品集合 |
 | MAP@12 当前最佳 | ~0.0372 | Phase 1 freq_tier 交互 + Phase 2 分 tier 召回权重 (本地评估) |
-| LB 最佳 | 0.02540 | Kaggle Leaderboard (+BPR 特征, +11.9%) |
+| LB 最佳 | 0.03105 | Kaggle Leaderboard (freq_tier + tier 权重 + 性能优化) |
 | Recall@300 | ~21.7% | 6 通道 RRF 融合在全体验证期买家上的召回 |
 
 **关键边界**：MAP@12 只在验证期买家上计算。非验证期买家**无法评估 MAP**。
@@ -90,7 +90,7 @@ Agent 不需要记住每条规则，必须知道何时去哪里查：
 
 ```bash
 # 缓存完整性
-ls output/cache/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence}.parquet
+ls output/cache_cv/cutoff_0d/recall_channels/{rule,trending,price_range,profile,repurchase,cooccurrence}.parquet
 
 # 通道导入 + 仅 8 个活跃通道
 python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['cooccurrence','price_range','profile','repurchase','rule','trending']; print('OK')"

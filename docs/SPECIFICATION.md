@@ -1,6 +1,6 @@
 # H&M 推荐系统 — 架构与基线规范
 
-**Version**: 3.7 | **Last Updated**: 2026-06-24 | **Audience**: AI agent + 开发者
+**Version**: 3.8 | **Last Updated**: 2026-07-06 | **Audience**: AI agent + 开发者
 
 ---
 
@@ -50,7 +50,7 @@
 | cutoff_days | 缓存目录 | 用途 |
 |-------------|----------|------|
 | `None` | `output/cache_full/` | Kaggle 提交（全量数据作历史） |
-| `0` | `output/cache/` | eval 模式（最后 7 天为验证期） |
+| `0` | `output/cache_cv/cutoff_0d/` | eval 模式（最后 7 天为验证期） |
 | `7`, `14`, `21`, ... | `output/cache_cv/cutoff_Nd/` | CV 窗口（max_date 前移 N 天） |
 
 **数据完整性规则**：详见 `docs/rules/data-integrity.md`（R001-R005）。

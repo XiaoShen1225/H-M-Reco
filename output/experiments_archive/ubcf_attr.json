@@ -1,9 +1,0 @@
-{
-  "recall": 0.0387,
-  "hits": 242,
-  "total_gt": 6255,
-  "zero_recall_pct": 90.0,
-  "recall_time_s": 40.8,
-  "build_time_s": 97.0,
-  "total_time_s": 137.0
-}
