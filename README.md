@@ -1,25 +1,36 @@
 # H&M 个性化推荐系统
 
-H&M 商品推荐系统 — 基于多通道召回 + LightGBM LambdaRank 排序，支持五折交叉验证和 Kaggle Submission 生成。
+H&M 商品推荐系统 — 多通道召回 + LightGBM LambdaRank 排序，Kaggle 竞赛级别，MAP@12 > 0.03。
 
 ## 快速开始
 
 ```bash
-# 安装依赖
 pip install -r requirements.txt
 
-# 评估模式（默认 10000 用户评估 MAP@12）
-python evaluate.py
+# 数据准备（一站式召回 + 特征缓存）
+python scripts/prepare.py
 
-# 全量 submission 模式
-python evaluate.py --full
+# 训练（10 窗口联合训练，7d 早停）
+python scripts/train.py --joint
 
-# 指定评估用户数
-python evaluate.py -n 5000
+# 评估（5K 用户 × 5 轮采样）
+python scripts/predict.py -n 5000 -r 5
 
-# 禁用指定召回通道
-python evaluate.py -d content,svd
+# Kaggle 提交
+python scripts/prepare.py --submit
+python scripts/train.py --joint -w 70,63,56,49,42,35,28,21,14,7,0
+python scripts/predict.py --submit
 ```
+
+## 核心流水线
+
+| 阶段 | 命令 | 功能 |
+|------|------|------|
+| P1 | `python scripts/prepare.py` | 一站式召回 + 特征缓存 |
+| P1 | `python scripts/prepare.py --submit` | 提交模式 (cache_full/) |
+| P2 | `python scripts/train.py --joint` | 多窗口联合训练 → `lgb_model.txt` |
+| P3 | `python scripts/predict.py -n 5000 -r 5` | 采样评估 MAP@12 |
+| P3 | `python scripts/predict.py --submit` | Kaggle Submission |
 
 ## 项目结构
 
@@ -28,110 +39,115 @@ src/hm_recommender/
 ├── data/              # 数据加载、清洗、时间切分
 │   ├── loader.py      #    CSV → Polars 加载 + schema 校验
 │   └── cleaner.py     #    用户/商品/交易清洗
-├── recall/            # 多通道召回（10 通道）
+├── recall/            # 多通道召回
 │   ├── base.py            # 抽象基类
-│   ├── user_index.py      # 共享 UserIndex
 │   ├── rule.py            # 规则召回（兜底）
-│   ├── itemcf.py          # ItemCF 协同过滤（支持 Swing + CSR 稀疏矩阵）
 │   ├── trending.py        # 热门趋势
 │   ├── profile.py         # 用户画像匹配
 │   ├── repurchase.py      # 复购预测
 │   ├── price_range.py     # 价格区间
-│   ├── content_recall.py  # 基于内容的召回（SVD 降维属性向量）
-│   ├── svd_recall.py      # SVD 矩阵分解
-│   ├── product_code.py    # 同款商品变体
-│   ├── ubcf.py            # UBCF（FAISS + TF-IDF + SVD，Kaggle 冠军方案）
-│   └── fusion.py          # 多路召回融合（Union + dedup）
+│   ├── cooccurrence.py    # 共现召回（时间加权）
+│   ├── bpr.py             # BPR 矩阵分解召回
+│   └── fusion.py          # 多路召回融合（RRF + 分 tier 权重）
 ├── models/            # 排序模型
-│   ├── ranker.py      #    LightGBM LambdaRank（支持 ONNX 导入/导出）
-│   └── training.py    #    训练样本构建（正负采样）
+│   ├── ranker.py      #    LightGBM LambdaRank
+│   └── training.py    #    训练样本构建（时序切分 + 负采样）
 ├── evaluation/        # 评估指标
-│   └── metrics.py     #    MAP@K, Recall@K, 显著性检验, 系统上限分析
+│   └── metrics.py     #    MAP@K, Recall@K, NDCG@K
 ├── utils/             # 工具模块
-│   ├── logging_config.py  # 结构化日志（structlog + Rich）
-│   ├── memory.py          # 内存管理
-│   └── lru_cache.py       # LRU 缓存
-├── features.py        # 特征构建（88+ 维特征 + Feature Store 磁盘缓存）
-├── experiment.py      # 实验框架（ChannelRegistry/FeatureGroupConfig/ExperimentTracker）
-├── config.py          # 全局配置
-├── config_models.py   # Pydantic 配置模型（类型安全）
-└── pipeline.py        # 核心管线（交叉验证 + Submission 生成）
+│   ├── logging_config.py
+│   └── memory.py
+├── features.py        # 特征构建（81 维 + Feature Store 缓存）
+├── experiment.py      # 实验框架（ChannelRegistry / 特征组）
+├── config.py          # 全局配置（LGB 参数等）
+└── pipeline.py        # 核心管线（训练 + 联合训练 + CV）
+
+scripts/
+├── prepare.py         # 数据准备（召回 + 特征构建）
+├── train.py           # 训练入口
+├── predict.py         # 预测 + 评估 + Submission
+├── eval.py            # 逐通道 + 融合 Recall 评估
+├── tune.py            # 超参调优
+├── tune_channel_weights.py  # 分 tier 通道权重搜索
+└── permutation_importance.py # 特征重要性审计
 ```
 
 ## 架构
 
 ```
-                   ┌──────────────┐
-                   │   CSV 数据    │
-                   └──────┬───────┘
-                          ▼
-                  ┌───────────────┐
-                  │   DataLoader  │
-                  │  + Cleaner    │
-                  └───────┬───────┘
-                          ▼
-    ┌─────────────────────────────────┐
-    │         召回阶段 (Recall)         │
-    │  ┌────┐ ┌────┐ ┌────┐ ... ┌───┐ │
-    │  │rule│ │ cf │ │trend│     │svd│ │
-    │  └────┘ └────┘ └────┘     └───┘ │
-    │         MultiRecallFusion        │
-    └──────────────┬──────────────────┘
-                   ▼
-          ┌──────────────────┐
-          │  FeatureBuilder  │ ← 50+ 维特征
-          └──────┬───────────┘
-                   ▼
-          ┌──────────────────┐
-          │ LGBM LambdaRank  │ ← 排序
-          └──────┬───────────┘
-                   ▼
-          ┌──────────────────┐
-          │ Submission.csv   │
-          └──────────────────┘
+                    ┌──────────────┐
+                    │   CSV 数据    │
+                    └──────┬───────┘
+                           ▼
+                   ┌───────────────┐
+                   │   DataLoader  │
+                   │  + Cleaner    │
+                   └───────┬───────┘
+                           ▼
+     ┌─────────────────────────────────┐
+     │         召回阶段 (Recall)         │
+     │  rule trending repurchase       │
+     │  profile price_range cooccur    │
+     │         RRF Fusion              │
+     └──────────────┬──────────────────┘
+                    ▼
+           ┌──────────────────┐
+           │  FeatureBuilder  │ ← 81 维特征
+           └──────┬───────────┘
+                    ▼
+           ┌──────────────────┐
+           │ LGBM LambdaRank  │ ← 排序 (GOSS)
+           └──────┬───────────┘
+                    ▼
+           ┌──────────────────┐
+           │ Submission.csv   │
+           └──────────────────┘
 ```
 
-## 评估指标
+## 关键指标
 
-| 指标 | 说明 |
-|------|------|
-| MAP@12 | 主评估指标，Kaggle 官方标准 |
-| Recall@500 | 召回覆盖率 |
-| NDCG@12 | 排序质量（LightGBM 训练目标） |
-| 五折交叉验证 | 时间维度切分，防数据泄露 |
+| 指标 | 值 | 说明 |
+|------|------|------|
+| MAP@12 本地最佳 | ~0.0372 | Phase 1 freq_tier + Phase 2 分 tier 权重 |
+| LB 最佳 | 0.03105 | Kaggle Leaderboard |
+| Recall@300 | ~21.7% | 6 通道 RRF 融合 |
+| 特征数 | 81 | 含 BPR 隐语义 + 窗口感知特征 |
+| 训练窗口 | 10 (70d~7d) | 联合训练，最小窗口验证+早停 |
+
+## 评估与诊断
 
 ```bash
+# 逐通道 + 融合 Recall
+python scripts/eval.py
+python scripts/eval.py --fusion-only
+python scripts/eval.py --ablate
+
+# 跨窗口泛化评估
+python scripts/eval.py --cross-window -n 5000
+
+# 特征重要性审计
+python scripts/permutation_importance.py -n 3000
+
 # 五折交叉验证
-python -c "from hm_recommender.pipeline import run_cross_validation; run_cross_validation()"
+python scripts/train.py --cv
 ```
-
-## 配置
-
-项目支持三种配置方式（优先级递增）：
-
-1. **默认配置** — `config_models.py` 中的 Pydantic 模型默认值
-2. **配置文件** — 在项目根目录创建 `config.json`
-3. **环境变量** — 前缀 `HM__`（如 `HM__SYSTEM__RANDOM_SEED=42`）
-
-参考 `config.example.json` 查看配置格式。
 
 ## 缓存系统
 
-Pipeline 自动缓存以下中间结果以加速重复运行：
-
 | 缓存 | 路径 | 说明 |
 |------|------|------|
-| Feature Store | `output/cache/features/` | 商品/用户预计算统计量 |
-| ItemCF 矩阵 | `output/cache/itemcf/` | 商品相似度矩阵 |
-| CV 检查点 | `output/cache/cv_checkpoint.json` | 五折断点续跑 |
+| Feature Store | `output/cache_cv/cutoff_{N}d/features/` | per-window 特征预计算 |
+| 召回通道 | `output/cache_cv/cutoff_{N}d/recall_channels/` | 通道候选集 parquet |
+| BPR Cache | `output/cache_cv/cutoff_{N}d/bpr/` | BPR 因子 + embedding |
+| 全量提交 | `output/cache_full/` | `--submit` 模式专用 |
 
 ## 开发
 
 ```bash
-# 语法检查
-python -m py_compile src/hm_recommender/pipeline.py
+# 规范自检
+python -c "from hm_recommender.recall import *; from hm_recommender.experiment import ChannelRegistry; r = ChannelRegistry(); assert sorted(r.enabled_names()) == ['cooccurrence','price_range','profile','repurchase','rule','trending']; print('OK')"
 
-# 运行测试（需要 polars 正常工作）
+# 运行测试
 pytest tests/
 ```
 
@@ -141,5 +157,4 @@ pytest tests/
 - Polars — 数据处理后端
 - LightGBM — LambdaRank 排序模型
 - Optuna — 超参优化
-- SHAP — 特征重要性分析
 - Pydantic — 配置校验
