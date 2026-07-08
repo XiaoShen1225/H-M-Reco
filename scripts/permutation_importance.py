@@ -105,8 +105,7 @@ def main():
     print("\n[2/5] 加载 Feature Store + 模型 ...")
     from hm_recommender.recall.visual_sim import get_visual_service
     from hm_recommender.recall.user_index import UserIndex
-    visual_svc = get_visual_service(
-        str(ctx.cache_layout.cache_dir), backbone=VISUAL_BACKBONE)
+    visual_svc = get_visual_service(backbone=VISUAL_BACKBONE)
     user_idx = UserIndex(ctx.history_clean)
     feat_builder = FeatureBuilder.from_cache(
         feat_store_dir, ctx.articles_clean, ctx.customers_clean, ctx.history_clean,

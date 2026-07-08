@@ -448,7 +448,7 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True, ctx=None):
     """
     from datetime import timedelta
     import json
-    from .config import VISUAL_BACKBONE, get_cache_dirs
+    from .config import VISUAL_BACKBONE
     from .data import load_data, TransactionCleaner
     from .data.loader import convert_customer_ids
     from .recall.user_index import UserIndex
@@ -549,8 +549,7 @@ def run_cross_validation(sample_frac=None, n_splits=5, resume=True, ctx=None):
         t_fb = time.time()
         fold_feat_dir = str(pathlib.Path(OUTPUT_DIR) / "cache" / f"cv_fold{fold+1}" / "features")
         with memory_tracker("feature_building", enable_tracemalloc=False):
-            visual_svc = get_visual_service(
-                get_cache_dirs(full=False)["cache_dir"], backbone=VISUAL_BACKBONE)
+            visual_svc = get_visual_service(backbone=VISUAL_BACKBONE)
             feat_builder = FeatureBuilder(articles_clean, customers_clean, history_clean,
                                           store_dir=fold_feat_dir,
                                           visual_sim_service=visual_svc,

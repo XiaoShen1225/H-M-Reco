@@ -61,8 +61,7 @@ def prepare_data(sample_frac, cutoff):
 
     print("加载 Feature Store ...")
     from hm_recommender.recall.visual_sim import get_visual_service
-    visual_svc = get_visual_service(
-        str(cache.cache_dir), backbone=VISUAL_BACKBONE)
+    visual_svc = get_visual_service(backbone=VISUAL_BACKBONE)
     user_idx = UserIndex(h_clean)
     feat_builder = FeatureBuilder.from_cache(
         feat_store_dir, a_clean, c_clean, h_clean,
